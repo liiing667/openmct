@@ -235,7 +235,48 @@ export default class TelemetryTableConfiguration extends EventEmitter {
     this.updateConfiguration(configuration);
   }
 
+  /**
+   * Restore the visible column set from a shared query snapshot.
+   *
+   * Columns present in `visibleColumnKeys` are shown (in the snapshot order),
+   * all other known columns are hidden for the current view. Unknown keys
+   * (e.g. a column removed since the snapshot was shared) are ignored.
+   *
+   * @param {string[]} visibleColumnKeys ordered keys that should be visible
+   */
+  applyVisibleColumnKeys(visibleColumnKeys) {
+    if (!Array.isArray(visibleColumnKeys) || visibleColumnKeys.length === 0) {
+      return;
+    }
+
+    const allKnownKeys = Object.keys(this.getAllHeaders());
+    const knownVisibleKeys = visibleColumnKeys.filter((key) => allKnownKeys.includes(key));
+
+    if (knownVisibleKeys.length === 0) {
+      return;
+    }
+
+    const configuration = this.getConfiguration();
+    configuration.hiddenColumns = buildHiddenColumns(allKnownKeys, knownVisibleKeys);
+    configuration.columnOrder = [...knownVisibleKeys];
+
+    this.updateConfiguration(configuration);
+    this.emit('change', configuration);
+  }
+
   destroy() {
     this.unlistenFromMutation();
   }
+}
+
+function buildHiddenColumns(allKnownKeys, visibleKeys) {
+  const hiddenColumns = {};
+
+  allKnownKeys.forEach((key) => {
+    if (!visibleKeys.includes(key)) {
+      hiddenColumns[key] = true;
+    }
+  });
+
+  return hiddenColumns;
 }

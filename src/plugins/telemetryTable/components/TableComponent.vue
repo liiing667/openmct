@@ -291,12 +291,18 @@ import { onMounted, ref, toRaw } from 'vue';
 
 import stalenessMixin from '@/ui/mixins/staleness-mixin';
 
-import CSVExporter, { sanitizeCsvFormulaInjection } from '../../../exporters/CSVExporter.js';
+import CSVExporter from '../../../exporters/CSVExporter.js';
 import ProgressBar from '../../../ui/components/ProgressBar.vue';
 import Search from '../../../ui/components/SearchComponent.vue';
 import ToggleSwitch from '../../../ui/components/ToggleSwitch.vue';
 import { useResizeObserver } from '../../../ui/composables/resize.js';
+import clipboard from '../../../utils/clipboard.js';
 import { MODE, ORDER } from '../constants.js';
+import {
+  applyQuerySnapshot,
+  buildQuerySnapshotUrl,
+  parseQuerySnapshot
+} from '../querySnapshot.js';
 import SizingRow from './SizingRow.vue';
 import TableColumnHeader from './TableColumnHeader.vue';
 import TableFooterIndicator from './TableFooterIndicator.vue';
@@ -397,6 +403,7 @@ export default {
       hideHeaders: configuration.hideHeaders,
       totalNumberOfRows: 0,
       rowContext: {},
+      hasQueryError: false,
       telemetryMode: configuration.telemetryMode,
       rowLimit: configuration.rowLimit,
       persistModeChange: configuration.persistModeChange,
@@ -538,6 +545,8 @@ export default {
     this.table.on('historical-rows-processed', this.checkForMarkedRows);
     this.table.on('outstanding-requests', this.outstandingRequests);
     this.table.on('telemetry-staleness', this.handleStaleness);
+    this.table.on('request-error', this.handleRequestError);
+    this.table.on('request-error-cleared', this.clearRequestError);
 
     this.table.configuration.on('change', this.handleConfigurationChanges);
 
@@ -565,6 +574,8 @@ export default {
 
     // Scroll to the top of the table after loading
     this.addToAfterLoadActions(this.scroll);
+
+    this.restoreQuerySnapshot();
   },
   beforeUnmount() {
     this.table.off('object-added', this.addObject);
@@ -573,6 +584,8 @@ export default {
     this.table.off('refresh', this.clearRowsAndRerender);
     this.table.off('outstanding-requests', this.outstandingRequests);
     this.table.off('telemetry-staleness', this.handleStaleness);
+    this.table.off('request-error', this.handleRequestError);
+    this.table.off('request-error-cleared', this.clearRequestError);
 
     this.table.configuration.off('change', this.handleConfigurationChanges);
 
@@ -834,26 +847,18 @@ export default {
       this.contentTable.style.height = this.totalHeight + 'px';
     },
     /**
-     * Object display names are user input; sanitize the name column for CSV injection.
-     * If other call sites pass object names into CSV, use the same helper on those fields.
+     * Export the given rows as CSV. Formula-injection protection and empty-cell
+     * handling are applied at the file boundary for every column based on column
+     * semantics: text columns (including the Name column) are neutralized, while
+     * numeric columns keep exact values so legitimate negative numbers and full
+     * precision survive the export.
      */
     exportAsCSV(data) {
       const headerKeys = Object.keys(this.headers);
-      const nameKey = 'name';
-      const sanitizedData = data.map((row) => {
-        if (!row[nameKey]) {
-          return row;
-        }
-
-        return {
-          ...row,
-          [nameKey]: sanitizeCsvFormulaInjection(row[nameKey])
-        };
-      });
-
-      this.csvExporter.export(sanitizedData, {
+      this.csvExporter.export(data, {
         filename: this.table.domainObject.name + '.csv',
-        headers: headerKeys
+        headers: headerKeys,
+        columnTypes: this.table.getColumnTypes()
       });
     },
     getTableRowData() {
@@ -886,6 +891,63 @@ export default {
     },
     outstandingRequests(loading) {
       this.loading = loading;
+    },
+    handleRequestError() {
+      this.hasQueryError = true;
+      this.openmct.notifications.error(
+        'Historical telemetry query failed. Real-time data continues; retry the historical query.'
+      );
+      if (this.viewActionsCollection) {
+        this.viewActionsCollection.show(['retry-historical-query']);
+        this.viewActionsCollection.enable(['retry-historical-query']);
+      }
+    },
+    clearRequestError() {
+      this.hasQueryError = false;
+      if (this.viewActionsCollection) {
+        this.viewActionsCollection.hide(['retry-historical-query']);
+      }
+    },
+    retryFailedQueries() {
+      const retried = this.table.retryFailedRequests();
+      if (retried === 0) {
+        this.openmct.notifications.info('No failed queries to retry.');
+      } else {
+        this.clearRequestError();
+      }
+
+      return retried;
+    },
+    shareQuerySnapshot() {
+      const visibleColumnKeys = Object.keys(this.headers);
+      const url = buildQuerySnapshotUrl(this.openmct, visibleColumnKeys);
+
+      if (navigator.clipboard) {
+        clipboard
+          .updateClipboard(url)
+          .then(() => {
+            this.openmct.notifications.info('Query snapshot link copied to clipboard');
+          })
+          .catch(() => {
+            this.openmct.notifications.error('Unable to copy query snapshot link');
+          });
+      }
+
+      return url;
+    },
+    restoreQuerySnapshot() {
+      const snapshot = parseQuerySnapshot(this.openmct);
+
+      if (!snapshot) {
+        return;
+      }
+
+      applyQuerySnapshot(this.openmct, this.table, snapshot);
+      this.updateHeaders();
+
+      this.openmct.notifications.info(
+        'Restored telemetry table query snapshot from the shared link.'
+      );
     },
     handleStaleness({ keyString, stalenessResponse }) {
       this.addOrRemoveStaleObject(keyString, stalenessResponse);
@@ -1181,6 +1243,8 @@ export default {
         type: 'telemetry-table',
         exportAllDataAsCSV: this.exportAllDataAsCSV,
         exportMarkedDataAsCSV: this.exportMarkedDataAsCSV,
+        shareQuerySnapshot: this.shareQuerySnapshot,
+        retryFailedQueries: this.retryFailedQueries,
         unmarkAllRows: this.unmarkAllRows,
         togglePauseByButton: this.togglePauseByButton,
         expandColumns: this.recalculateColumnWidths,
@@ -1199,6 +1263,13 @@ export default {
         this.viewActionsCollection.disable(['export-csv-all']);
       } else {
         this.viewActionsCollection.enable(['export-csv-all']);
+      }
+
+      if (this.hasQueryError) {
+        this.viewActionsCollection.show(['retry-historical-query']);
+        this.viewActionsCollection.enable(['retry-historical-query']);
+      } else {
+        this.viewActionsCollection.hide(['retry-historical-query']);
       }
 
       if (this.paused) {

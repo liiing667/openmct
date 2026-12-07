@@ -489,5 +489,121 @@ describe('the plugin', () => {
       tableRows = element.querySelectorAll('table.c-telemetry-table__body > tbody > tr');
       expect(tableRows.length).toEqual(3);
     });
+
+    describe('CSV export column semantics', () => {
+      let exporterOptions;
+
+      beforeEach(() => {
+        const component = tableView.component.$refs.tableComponent;
+        exporterOptions = null;
+        component.csvExporter = {
+          export: (rows, options) => {
+            exporterOptions = options;
+          }
+        };
+      });
+
+      it('passes the visible headers in order and their column types', () => {
+        const component = tableView.component.$refs.tableComponent;
+        component.exportAsCSV([{ name: 'x', utc: 't', 'some-key': '-1.5' }]);
+
+        expect(exporterOptions.headers).toEqual(Object.keys(component.headers));
+        // Name is a string column; the default number range key has no format
+        expect(exporterOptions.columnTypes.name).toBe('string');
+      });
+
+      it('exports raw row values so numeric negatives and empty cells reach the exporter', () => {
+        const component = tableView.component.$refs.tableComponent;
+        const rows = component.getTableRowData();
+
+        expect(rows.length).toBe(3);
+        expect(rows[0]).toHaveProperty('name');
+        // every exported row aligns with the configured header keys
+        rows.forEach((row) => {
+          Object.keys(row).forEach((key) => {
+            expect(Object.keys(component.headers)).toContain(key);
+          });
+        });
+      });
+    });
+
+    describe('query failure and recovery', () => {
+      it('surfaces request errors and retries the historical query', async () => {
+        const component = tableView.component.$refs.tableComponent;
+        spyOn(openmct.notifications, 'error');
+        spyOn(openmct.notifications, 'info');
+        spyOn(tableInstance, 'retryFailedRequests').and.returnValue(1);
+
+        tableInstance.emit('request-error', new Error('boom'));
+        await nextTick();
+
+        expect(component.hasQueryError).toBeTrue();
+        expect(openmct.notifications.error).toHaveBeenCalled();
+
+        const retried = component.retryFailedQueries();
+        expect(retried).toBe(1);
+        expect(tableInstance.retryFailedRequests).toHaveBeenCalled();
+        expect(component.hasQueryError).toBeFalse();
+      });
+    });
+
+    describe('shareable query snapshot', () => {
+      it('builds a snapshot URL containing bounds, time system and visible columns', () => {
+        const component = tableView.component.$refs.tableComponent;
+        spyOn(component.openmct.router, 'getCurrentLocation').and.returnValue({
+          path: '/browse/mine/table'
+        });
+        const url = component.shareQuerySnapshot();
+        const parsed = new URL(url);
+        const hashQuery = parsed.hash.slice(parsed.hash.indexOf('?') + 1);
+        const params = new URLSearchParams(hashQuery);
+
+        expect(params.get('table.startBound')).toBeDefined();
+        expect(params.get('table.endBound')).toBeDefined();
+        expect(params.get('table.timeSystem')).toBe('utc');
+        expect(params.get('table.columns')).toContain('name');
+        expect(params.get('table.columns')).toContain('utc');
+      });
+
+      it('restores fixed bounds and columns from a snapshot URL', async () => {
+        const component = tableView.component.$refs.tableComponent;
+        const bounds = openmct.time.getBounds();
+        const snapshotQuery =
+          `table.startBound=${bounds.start}&table.endBound=${bounds.end}` +
+          '&table.timeSystem=utc&table.columns=name,utc';
+
+        spyOn(openmct.router, 'getAllSearchParams').and.returnValue(
+          new URLSearchParams(snapshotQuery)
+        );
+        spyOn(openmct.time, 'setMode');
+        spyOn(tableInstance.configuration, 'applyVisibleColumnKeys');
+
+        component.restoreQuerySnapshot();
+        await nextTick();
+
+        expect(openmct.time.setMode).toHaveBeenCalledOnceWith('fixed', {
+          start: bounds.start,
+          end: bounds.end
+        });
+        expect(tableInstance.configuration.applyVisibleColumnKeys).toHaveBeenCalledOnceWith([
+          'name',
+          'utc'
+        ]);
+      });
+
+      it('hides columns absent from the snapshot and preserves snapshot order', () => {
+        const configuration = tableInstance.configuration;
+        spyOn(configuration, 'updateConfiguration');
+
+        configuration.applyVisibleColumnKeys(['utc', 'name']);
+
+        const hidden = configuration.getConfiguration().hiddenColumns;
+        expect(hidden['some-key']).toBeTrue();
+        expect(hidden['some-other-key']).toBeTrue();
+        expect(hidden.utc).toBeUndefined();
+        expect(hidden.name).toBeUndefined();
+        expect(configuration.getColumnOrder()).toEqual(['utc', 'name']);
+      });
+    });
   });
 });

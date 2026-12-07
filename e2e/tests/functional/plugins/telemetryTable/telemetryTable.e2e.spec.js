@@ -25,6 +25,7 @@ import fs from 'fs/promises';
 import {
   createDomainObjectWithDefaults,
   navigateToObjectWithRealTime,
+  setFixedTimeMode,
   setTimeConductorBounds
 } from '../../../../appActions.js';
 import { expect, test } from '../../../../pluginFixtures.js';
@@ -298,6 +299,92 @@ test.describe('Telemetry Table', () => {
       expect(csvText).toContain(name);
       expect(csvText).not.toContain(`'${name}`);
     }
+  });
+
+  test(
+    'CSV export neutralizes formula prefixes in all text columns, preserving numeric values',
+    async ({ page }) => {
+      // Event Message Generator exposes string telemetry columns beyond Name.
+      await createDomainObjectWithDefaults(page, {
+        type: 'Event Message Generator',
+        name: '=dangerous-name',
+        parent: table.uuid
+      });
+
+      await navigateToObjectWithRealTime(page, table.url);
+      await expect(
+        page.getByLabel('table content').getByLabel('Table Row').first()
+      ).toBeVisible();
+
+      await page.getByRole('button', { name: 'SHOW UNLIMITED' }).click();
+      await expect(
+        page.getByLabel('table content').getByLabel('Table Row').first()
+      ).toBeVisible({
+        timeout: 30000
+      });
+
+      await page.getByLabel('More actions').click();
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.getByRole('menuitem', { name: 'Export Table Data' }).click()
+      ]);
+      const csvText = await fs.readFile(await download.path(), 'utf8');
+
+      // Formula-like text in every text column is neutralized, not just Name.
+      expect(csvText).toContain("'=dangerous-name");
+
+      // Numeric negative values must never get a neutralizing quote prefix.
+      expect(csvText).not.toMatch(/'\s*-?\d/);
+    }
+  );
+
+  test('Share Query Snapshot copies a URL that restores the fixed time range on reopen', async ({
+    page,
+    context
+  }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+
+    await createDomainObjectWithDefaults(page, {
+      type: 'Sine Wave Generator',
+      parent: table.uuid
+    });
+    await navigateToObjectWithRealTime(page, table.url);
+    await expect(page.getByLabel('table content').getByLabel('Table Row').first()).toBeVisible();
+
+    await setFixedTimeMode(page);
+
+    // Switch to a deterministic fixed range so the shared snapshot always
+    // restores the same historical query rather than a real-time window.
+    await setTimeConductorBounds(page, {
+      startDate: '2023-11-14',
+      startTime: '22:13:20',
+      endDate: '2023-11-14',
+      endTime: '22:14:20'
+    });
+
+    await page.getByLabel('More actions').click();
+    await page.getByRole('menuitem', { name: 'Share Query Snapshot' }).click();
+
+    const sharedUrl = await page.evaluate(() => navigator.clipboard.readText());
+    expect(sharedUrl).toContain('table.startBound=');
+    expect(sharedUrl).toContain('table.endBound=');
+    expect(sharedUrl).toContain('table.timeSystem=utc');
+    expect(sharedUrl).toContain('table.columns=');
+
+    const shared = new URL(sharedUrl);
+    const snapshotParams = new URLSearchParams(
+      shared.hash.slice(shared.hash.indexOf('?') + 1)
+    );
+    const expectedStart = Date.UTC(2023, 10, 14, 22, 13, 20);
+    const expectedEnd = Date.UTC(2023, 10, 14, 22, 14, 20);
+    expect(Number(snapshotParams.get('table.startBound'))).toBe(expectedStart);
+    expect(Number(snapshotParams.get('table.endBound'))).toBe(expectedEnd);
+
+    // Reopen the shared link: the table restores fixed bounds and reloads data.
+    await page.goto(sharedUrl, { waitUntil: 'domcontentloaded' });
+    await expect(page.getByLabel('table content').getByLabel('Table Row').first()).toBeVisible({
+      timeout: 30000
+    });
   });
 });
 

@@ -67,6 +67,11 @@ export default class TelemetryCollection extends EventEmitter {
     this.pageState = undefined;
     this.lastBounds = undefined;
     this.requestAbort = undefined;
+    // Monotonic token identifying the most recent historical request. Responses
+    // belonging to an older request (e.g. one aborted by a bounds change or
+    // destroy()) must never be written into the current collection.
+    this.historicalRequestId = 0;
+    this.isDestroyed = false;
     this.isStrategyLatest = this.options.strategy === 'latest';
     this.dataOutsideTimeBounds = false;
     this.modeChanged = false;
@@ -178,6 +183,8 @@ export default class TelemetryCollection extends EventEmitter {
    * to remove any listeners
    */
   destroy() {
+    this.isDestroyed = true;
+
     if (this.requestAbort) {
       this.requestAbort.abort();
     }
@@ -205,6 +212,10 @@ export default class TelemetryCollection extends EventEmitter {
    * @private
    */
   async _requestHistoricalTelemetry() {
+    // A reset/destroy may have happened while an earlier request was in flight.
+    // Capture this request's identity so a late, cancellation-ignoring provider
+    // response cannot populate data that belongs to an obsolete query.
+    const requestId = ++this.historicalRequestId;
     const options = this.openmct.telemetry.standardizeRequestOptions({ ...this.options });
     const historicalProvider = this.openmct.telemetry.findRequestProvider(
       this.domainObject,
@@ -233,10 +244,31 @@ export default class TelemetryCollection extends EventEmitter {
       );
       historicalData = await historicalProvider.request(this.domainObject, modifiedOptions);
     } catch (error) {
+      if (requestId !== this.historicalRequestId || this.isDestroyed) {
+        // This request was superseded or the collection was torn down. Any
+        // abort emitted below was already balanced by the replacing request,
+        // so do not emit request lifecycle events for the stale one.
+        return;
+      }
+
+      // This request has settled without data. Clear the in-flight marker so a
+      // retry is possible, and balance the requestStarted lifecycle event.
+      this.requestAbort = undefined;
+      this.emit('requestEnded');
+
       if (error.name !== 'AbortError') {
         console.error('Error requesting telemetry data...');
         this._error(error);
       }
+
+      return;
+    }
+
+    if (requestId !== this.historicalRequestId || this.isDestroyed) {
+      // The provider ignored the AbortSignal and resolved after the collection
+      // was reset/destroyed. Discard the response so the obsolete query cannot
+      // overwrite or extend the current (possibly already successful) results.
+      return;
     }
 
     this.emit('requestEnded');
@@ -247,6 +279,34 @@ export default class TelemetryCollection extends EventEmitter {
     }
 
     this._processNewTelemetry(historicalData, false);
+  }
+
+  /**
+   * Re-request historical telemetry after a previous request failed.
+   * Real-time subscriptions remain active across the failure, so only the
+   * historical portion needs to be retried.
+   * @returns {boolean} `false` when a retry is not possible (destroyed or
+   * a request already in flight)
+   */
+  retryHistoricalTelemetry() {
+    if (this.isDestroyed) {
+      return false;
+    }
+
+    if (this.requestAbort) {
+      // A request is still in flight; it must settle before a retry.
+      return false;
+    }
+
+    // Drop partial data from the failed attempt so the retried query rebuilds
+    // a consistent snapshot, mirroring a normal reset.
+    this.boundedTelemetry = [];
+    this.futureBuffer = [];
+    this.emit('clear');
+
+    this._requestHistoricalTelemetry();
+
+    return true;
   }
 
   /**
@@ -277,7 +337,7 @@ export default class TelemetryCollection extends EventEmitter {
    * @private
    */
   _processNewTelemetry(telemetryData, isSubscriptionData = false) {
-    if (telemetryData === undefined) {
+    if (this.isDestroyed || telemetryData === undefined) {
       return;
     }
 
@@ -637,7 +697,12 @@ export default class TelemetryCollection extends EventEmitter {
    * @private
    */
   _error(message) {
-    throw new Error(message);
+    const error = message instanceof Error ? message : new Error(message);
+
+    // Surface request failures as an event instead of an unhandled rejection so
+    // views can react and offer a retry (see retryHistoricalTelemetry). The
+    // real-time subscription stays active across historical request failures.
+    this.emit('error', error);
   }
 
   _warn(message) {

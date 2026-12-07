@@ -42,6 +42,30 @@ const exportMarkedDataAsCSV = {
   group: 'view'
 };
 
+const shareQuerySnapshot = {
+  name: 'Share Query Snapshot',
+  key: 'share-query-snapshot',
+  description: 'Copy a link that reopens this table with the current time bounds and columns',
+  cssClass: 'icon-link labeled',
+  invoke: (objectPath, view) => {
+    view.getViewContext().shareQuerySnapshot();
+  },
+  group: 'view'
+};
+
+const retryHistoricalQuery = {
+  name: 'Retry Historical Query',
+  key: 'retry-historical-query',
+  description: 'Retry the failed historical telemetry query',
+  cssClass: 'icon-refresh labeled',
+  invoke: (objectPath, view) => {
+    view.getViewContext().retryFailedQueries();
+  },
+  // Only surfaced while a historical query has failed.
+  isHidden: true,
+  group: 'view'
+};
+
 const unmarkAllRows = {
   name: 'Unmark All Rows',
   key: 'unmark-all-rows',
@@ -105,6 +129,8 @@ const autosizeColumns = {
 const viewActions = [
   exportCSV,
   exportMarkedDataAsCSV,
+  shareQuerySnapshot,
+  retryHistoricalQuery,
   unmarkAllRows,
   pause,
   play,

@@ -49,6 +49,7 @@ export default class TelemetryTable extends EventEmitter {
     this.telemetryObjects = {};
     this.subscribedStaleObjects = new Map();
     this.telemetryCollections = {};
+    this.queryErrors = {};
     this.delayedActions = [];
     this.outstandingRequests = 0;
     this.stalenessSubscription = {};
@@ -63,6 +64,7 @@ export default class TelemetryTable extends EventEmitter {
     this.updateFilters = this.updateFilters.bind(this);
     this.clearData = this.clearData.bind(this);
     this.buildOptionsFromConfiguration = this.buildOptionsFromConfiguration.bind(this);
+    this.handleRequestError = this.handleRequestError.bind(this);
 
     this.filterObserver = undefined;
 
@@ -180,6 +182,9 @@ export default class TelemetryTable extends EventEmitter {
 
     this.telemetryCollections[keyString].on('requestStarted', this.incrementOutstandingRequests);
     this.telemetryCollections[keyString].on('requestEnded', this.decrementOutstandingRequests);
+    this.telemetryCollections[keyString].on('error', (error) =>
+      this.handleRequestError(keyString, error)
+    );
     this.telemetryCollections[keyString].on('remove', telemetryRemover);
     this.telemetryCollections[keyString].on('add', telemetryProcessor);
     this.telemetryCollections[keyString].on('clear', this.clearData);
@@ -247,6 +252,63 @@ export default class TelemetryTable extends EventEmitter {
         stalenessResponse: stalenessResponse
       });
     }
+  }
+
+  handleRequestError(keyString, error) {
+    this.queryErrors[keyString] = error;
+    this.lastRequestError = error;
+    this.emit('request-error', error);
+  }
+
+  /**
+   * Retry any historical queries whose underlying collection is not currently
+   * mid-request. Real-time subscriptions continue across failures; only the
+   * historical request is reissued.
+   * @returns {number} number of collections whose retry was started
+   */
+  retryFailedRequests() {
+    let retried = 0;
+
+    Object.keys(this.telemetryCollections).forEach((keyString) => {
+      const collection = this.telemetryCollections[keyString];
+      if (collection && collection.retryHistoricalTelemetry()) {
+        delete this.queryErrors[keyString];
+        retried++;
+      }
+    });
+
+    if (retried > 0) {
+      this.lastRequestError = undefined;
+      this.emit('request-error-cleared');
+    }
+
+    return retried;
+  }
+
+  hasRequestError() {
+    return Boolean(this.lastRequestError);
+  }
+
+  /**
+   * Map each visible column key to the semantic type/format of its metadata so
+   * exports can distinguish numeric columns (preserve negatives/precision)
+   * from text columns (neutralize formula injection).
+   * @returns {Object<string, string>}
+   */
+  getColumnTypes() {
+    const columnTypes = {};
+
+    Object.values(this.configuration.getColumns()).forEach((columns) => {
+      columns.forEach((column) => {
+        const key = column.getKey();
+
+        if (columnTypes[key] === undefined) {
+          columnTypes[key] = column.getMetadatum?.()?.format;
+        }
+      });
+    });
+
+    return columnTypes;
   }
 
   getTelemetryProcessor(keyString, columnMap, limitEvaluator) {
