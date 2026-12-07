@@ -132,6 +132,10 @@ class ImageExporter {
             }
           ]
         });
+
+        // Re-throw so callers (e.g. notebook snapshots) can avoid persisting
+        // an entry that references an image which was never captured.
+        throw error;
       });
   }
 

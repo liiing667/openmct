@@ -34,6 +34,8 @@ const TIME_BOUNDS = {
   START_DELTA: 'tc.startDelta',
   END_DELTA: 'tc.endDelta'
 };
+const TIME_MODE = 'tc.mode';
+const FIXED_MODE = 'fixed';
 
 export function addEntryIntoPage(notebookStorage, entries, entry) {
   const defaultSectionId = notebookStorage.defaultSectionId;
@@ -93,36 +95,48 @@ export function selectEntry({
   );
 }
 
+/**
+ * Rewrites a notebook embed's historic link so that reviewing it always
+ * reopens the exact, fixed time range captured at snapshot time, instead of
+ * resuming a running clock whose bounds keep moving.
+ *
+ * Real-time views encode the clock key in `tc.mode` together with clock
+ * offsets (`tc.startDelta`/`tc.endDelta`). A reviewable record needs the
+ * fixed mode (`tc.mode=fixed`) with the concrete start/end bounds that were
+ * captured. This performs that conversion on the link's query string while
+ * preserving every other parameter (view, object path, section, page, etc.).
+ * @param {import('openmct').OpenMCT} openmct
+ * @param {{start: number, end: number}} bounds the captured time bounds
+ * @param {string} historicLink the original view link, possibly in clock mode
+ * @returns {string} a link that reopens the view in fixed timespan mode
+ */
 export function getHistoricLinkInFixedMode(openmct, bounds, historicLink) {
-  if (historicLink.includes('tc.mode=fixed')) {
+  if (historicLink.includes(`${TIME_MODE}=${FIXED_MODE}`)) {
     return historicLink;
   }
 
-  openmct.time.getAllClocks().forEach((clock) => {
-    if (historicLink.includes(`tc.mode=${clock.key}`)) {
-      historicLink.replace(`tc.mode=${clock.key}`, 'tc.mode=fixed');
+  const queryIndex = historicLink.indexOf('?');
+  if (queryIndex === -1) {
+    return historicLink;
+  }
 
-      return;
-    }
-  });
+  const base = historicLink.slice(0, queryIndex);
+  const searchParams = new URLSearchParams(historicLink.slice(queryIndex + 1));
 
-  const params = historicLink.split('&').map((param) => {
-    if (param.includes(TIME_BOUNDS.START_BOUND) || param.includes(TIME_BOUNDS.START_DELTA)) {
-      param = `${TIME_BOUNDS.START_BOUND}=${bounds.start}`;
-    }
+  // Pin the record to fixed mode and the exact captured bounds.
+  searchParams.set(TIME_MODE, FIXED_MODE);
+  searchParams.set(TIME_BOUNDS.START_BOUND, bounds.start);
+  searchParams.set(TIME_BOUNDS.END_BOUND, bounds.end);
 
-    if (param.includes(TIME_BOUNDS.END_BOUND) || param.includes(TIME_BOUNDS.END_DELTA)) {
-      param = `${TIME_BOUNDS.END_BOUND}=${bounds.end}`;
-    }
+  // Clock offsets are meaningless once the clock is no longer running.
+  searchParams.delete(TIME_BOUNDS.START_DELTA);
+  searchParams.delete(TIME_BOUNDS.END_DELTA);
 
-    return param;
-  });
-
-  return params.join('&');
+  return `${base}?${searchParams.toString()}`;
 }
 
 export function createNewImageEmbed(image, openmct, imageName = '') {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = async () => {
       try {
@@ -153,6 +167,10 @@ export function createNewImageEmbed(image, openmct, imageName = '') {
       } catch (error) {
         console.error(`${error.message} - unable to embed image ${imageName}`, error);
         openmct.notifications.error(`${error.message} -- unable to embed image ${imageName}`);
+
+        // Reject so callers never push an undefined embed into a notebook
+        // entry, which would look complete while missing its evidence.
+        reject(error);
       }
     };
 

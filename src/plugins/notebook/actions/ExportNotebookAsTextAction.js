@@ -34,10 +34,15 @@ class ExportNotebookAsTextAction {
   getTagsForEntry(entry, domainObjectKeyString, annotations) {
     const foundTags = [];
     annotations.forEach((annotation) => {
-      const target = annotation.targets.find(
-        (annotationTarget) => annotationTarget.keyString === domainObjectKeyString
+      // A single annotation can target multiple entries in this notebook.
+      // Every matching target contributes its tags, otherwise an entry that
+      // shares an annotation with another entry would lose its tags on export.
+      const targetsEntry = annotation.targets.some(
+        (annotationTarget) =>
+          annotationTarget.keyString === domainObjectKeyString &&
+          annotationTarget.entryId === entry.id
       );
-      if (target?.entryId === entry.id) {
+      if (targetsEntry) {
         annotation.tags.forEach((tag) => {
           if (!foundTags.includes(tag)) {
             foundTags.push(tag);
@@ -127,7 +132,7 @@ class ExportNotebookAsTextAction {
             );
             const tags = this.getTagsForEntry(entry, domainObjectKeyString, foundAnnotations);
             const tagNames = tags.map((tag) => this.getTagName(tag, availableTags));
-            if (tagNames) {
+            if (tagNames.length) {
               notebookAsText += `Tags: ${tagNames.join(', ')}\n\n`;
             }
           }

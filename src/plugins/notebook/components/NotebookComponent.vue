@@ -643,20 +643,29 @@ export default {
       if (localImageDropped) {
         // local image(s) dropped from disk (file)
         const embeds = [];
-        await Promise.all(
-          dataTransferFiles.map(async (file) => {
-            if (file.type.includes('image')) {
-              const imageData = file;
+        for (const file of dataTransferFiles) {
+          if (file.type.includes('image')) {
+            try {
               const imageEmbed = await createNewImageEmbed(
-                imageData,
+                file,
                 this.openmct,
-                imageData?.name
+                file?.name
               );
               embeds.push(imageEmbed);
+            } catch (error) {
+              console.error(`Unable to embed image ${file?.name}`, error);
+              this.openmct.notifications.error(
+                `Unable to embed image ${file?.name}; no notebook entry was created for it.`
+              );
             }
-          })
-        );
-        this.newEntry(embeds);
+          }
+        }
+
+        // Only create the entry once every image was persisted, otherwise the
+        // entry could reference evidence that was never saved.
+        if (embeds.length) {
+          this.newEntry(embeds);
+        }
       } else if (imageUrl) {
         // remote image dropped (URL)
         try {
@@ -671,15 +680,22 @@ export default {
       } else if (snapshotId.length) {
         // snapshot object
         const snapshot = this.snapshotContainer.getSnapshot(snapshotId);
-        this.newEntry([snapshot.embedObject]);
-        this.snapshotContainer.removeSnapshot(snapshotId);
-
         const namespace = this.domainObject.identifier.namespace;
         const notebookImageDomainObject = updateNamespaceOfDomainObject(
           snapshot.notebookImageDomainObject,
           namespace
         );
-        saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
+        try {
+          // Persist the image before referencing it from the new entry.
+          await saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
+          this.newEntry([snapshot.embedObject]);
+          this.snapshotContainer.removeSnapshot(snapshotId);
+        } catch (error) {
+          console.error('Unable to save snapshot image', error);
+          this.openmct.notifications.error(
+            'Unable to save snapshot image; the snapshot remains available in the snapshot container.'
+          );
+        }
       } else if (domainObjectData) {
         // plain domain object
         const objectPath = JSON.parse(domainObjectData);

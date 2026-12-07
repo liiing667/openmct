@@ -38,6 +38,12 @@ export default class Snapshot {
         reader.onloadend = function () {
           this._saveSnapShot(notebookType, reader.result, thumbnail, snapshotMeta);
         }.bind(this);
+      }.bind(this),
+      function (error) {
+        // html2canvas failed or was cancelled; do not create an embed that
+        // references an image which was never captured.
+        console.error('Unable to capture snapshot image', error);
+        this.openmct.notifications.error('Unable to capture snapshot image, please try again.');
       }.bind(this)
     );
   }
@@ -45,58 +51,87 @@ export default class Snapshot {
   /**
    * @private
    */
-  _saveSnapShot(notebookType, fullSizeImageURL, thumbnailImageURL, snapshotMeta) {
+  async _saveSnapShot(notebookType, fullSizeImageURL, thumbnailImageURL, snapshotMeta) {
     const object = createNotebookImageDomainObject(fullSizeImageURL);
     const thumbnailImage = { src: thumbnailImageURL || '' };
     const snapshot = {
       fullSizeImageObjectIdentifier: object.identifier,
       thumbnailImage
     };
-    createNewEmbed(snapshotMeta, snapshot).then((embed) => {
-      if (notebookType === NOTEBOOK_DEFAULT) {
-        const notebookStorage = getDefaultNotebook();
+    let embed;
+    try {
+      embed = await createNewEmbed(snapshotMeta, snapshot);
+    } catch (error) {
+      console.error('Unable to create notebook entry from snapshot', error);
+      this.openmct.notifications.error('Unable to create notebook entry from snapshot.');
 
-        this._saveToDefaultNoteBook(notebookStorage, embed);
-        const notebookImageDomainObject = updateNamespaceOfDomainObject(
-          object,
-          notebookStorage.identifier.namespace
+      return;
+    }
+
+    if (notebookType === NOTEBOOK_DEFAULT) {
+      const notebookStorage = getDefaultNotebook();
+      const notebookImageDomainObject = updateNamespaceOfDomainObject(
+        object,
+        notebookStorage.identifier.namespace
+      );
+
+      try {
+        // Persist the image evidence first. The notebook entry only stores a
+        // reference to this object, so saving it afterwards could leave an
+        // entry pointing at an image that never made it to persistence.
+        await saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
+      } catch (error) {
+        console.error('Unable to save snapshot image', error);
+        this.openmct.notifications.error(
+          'Snapshot was not saved: unable to store the snapshot image. Please try again.'
         );
-        saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
-      } else {
-        this._saveToNotebookSnapshots(object, embed);
+
+        return;
       }
-    });
+
+      await this._saveToDefaultNoteBook(notebookStorage, embed);
+    } else {
+      this._saveToNotebookSnapshots(object, embed);
+    }
   }
 
   /**
    * @private
    */
-  _saveToDefaultNoteBook(notebookStorage, embed) {
-    this.openmct.objects.get(notebookStorage.identifier).then((domainObject) => {
-      return addNotebookEntry(this.openmct, domainObject, notebookStorage, embed).then(async () => {
-        let link = notebookStorage.link;
+  async _saveToDefaultNoteBook(notebookStorage, embed) {
+    const domainObject = await this.openmct.objects.get(notebookStorage.identifier);
+    try {
+      await addNotebookEntry(this.openmct, domainObject, notebookStorage, embed);
+    } catch (error) {
+      console.error('Unable to add snapshot to notebook', error);
+      this.openmct.notifications.error(
+        'Snapshot image was saved, but the notebook entry could not be created. Please try again.'
+      );
 
-        // Backwards compatibility fix (old notebook model without link)
-        if (!link) {
-          link = await getDefaultNotebookLink(this.openmct, domainObject);
-          notebookStorage.link = link;
-          setDefaultNotebook(this.openmct, notebookStorage);
-        }
+      return;
+    }
 
-        const { section, page } = getNotebookSectionAndPage(
-          domainObject,
-          notebookStorage.defaultSectionId,
-          notebookStorage.defaultPageId
-        );
-        if (!section || !page) {
-          return;
-        }
+    let link = notebookStorage.link;
 
-        const defaultPath = `${domainObject.name} - ${section.name} - ${page.name}`;
-        const msg = `Saved to Notebook ${defaultPath}`;
-        this._showNotification(msg, link);
-      });
-    });
+    // Backwards compatibility fix (old notebook model without link)
+    if (!link) {
+      link = await getDefaultNotebookLink(this.openmct, domainObject);
+      notebookStorage.link = link;
+      setDefaultNotebook(this.openmct, notebookStorage);
+    }
+
+    const { section, page } = getNotebookSectionAndPage(
+      domainObject,
+      notebookStorage.defaultSectionId,
+      notebookStorage.defaultPageId
+    );
+    if (!section || !page) {
+      return;
+    }
+
+    const defaultPath = `${domainObject.name} - ${section.name} - ${page.name}`;
+    const msg = `Saved to Notebook ${defaultPath}`;
+    this._showNotification(msg, link);
   }
 
   /**

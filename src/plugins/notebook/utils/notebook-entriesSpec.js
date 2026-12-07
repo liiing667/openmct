@@ -232,4 +232,63 @@ describe('Notebook Entries:', () => {
 
     expect(afterEntries).toEqual(undefined);
   });
+
+  describe('getHistoricLinkInFixedMode', () => {
+    const bounds = {
+      start: 1700000000000,
+      end: 1700000060000
+    };
+
+    it('converts a running clock (local) link into a fixed timespan link', () => {
+      const clockLink =
+        '#/browse/mine/telemetry?view=plot&tc.mode=local&tc.startDelta=60000&tc.endDelta=0&tc.timeSystem=utc';
+
+      const fixedLink = NotebookEntries.getHistoricLinkInFixedMode(openmct, bounds, clockLink);
+      const searchParams = new URLSearchParams(fixedLink.slice(fixedLink.indexOf('?') + 1));
+
+      expect(searchParams.get('tc.mode')).toEqual('fixed');
+      expect(searchParams.get('tc.startBound')).toEqual(String(bounds.start));
+      expect(searchParams.get('tc.endBound')).toEqual(String(bounds.end));
+      expect(searchParams.has('tc.startDelta')).toBe(false);
+      expect(searchParams.has('tc.endDelta')).toBe(false);
+      // non time-conductor parameters are preserved
+      expect(searchParams.get('view')).toEqual('plot');
+      expect(fixedLink.startsWith('#/browse/mine/telemetry?')).toBe(true);
+    });
+
+    it('converts any registered clock key, not only the local clock', () => {
+      const remoteClockKey = 'remote-clock';
+      const clockLink = `#/browse/mine/telemetry?tc.mode=${remoteClockKey}&tc.startDelta=1000&tc.endDelta=2000`;
+
+      const fixedLink = NotebookEntries.getHistoricLinkInFixedMode(openmct, bounds, clockLink);
+      const searchParams = new URLSearchParams(fixedLink.slice(fixedLink.indexOf('?') + 1));
+
+      expect(searchParams.get('tc.mode')).toEqual('fixed');
+      expect(searchParams.get('tc.startBound')).toEqual(String(bounds.start));
+      expect(searchParams.get('tc.endBound')).toEqual(String(bounds.end));
+      expect(searchParams.has('tc.startDelta')).toBe(false);
+      expect(searchParams.has('tc.endDelta')).toBe(false);
+    });
+
+    it('leaves an already fixed link untouched', () => {
+      const fixedLink =
+        '#/browse/mine/telemetry?tc.mode=fixed&tc.startBound=1&tc.endBound=2&tc.timeSystem=utc';
+
+      const result = NotebookEntries.getHistoricLinkInFixedMode(openmct, bounds, fixedLink);
+
+      expect(result).toEqual(fixedLink);
+    });
+
+    it('overwrites realtime bounds already present on the link with the captured bounds', () => {
+      const clockLink =
+        '#/browse/mine/telemetry?tc.mode=local&tc.startBound=111&tc.endBound=222&tc.timeSystem=utc';
+
+      const fixedLink = NotebookEntries.getHistoricLinkInFixedMode(openmct, bounds, clockLink);
+      const searchParams = new URLSearchParams(fixedLink.slice(fixedLink.indexOf('?') + 1));
+
+      expect(searchParams.get('tc.mode')).toEqual('fixed');
+      expect(searchParams.get('tc.startBound')).toEqual(String(bounds.start));
+      expect(searchParams.get('tc.endBound')).toEqual(String(bounds.end));
+    });
+  });
 });

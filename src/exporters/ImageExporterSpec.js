@@ -54,5 +54,25 @@ describe('The Image Exporter', () => {
       expect(returnedBlob.blob).not.toEqual(null);
       expect(returnedBlob.blob).toBeInstanceOf(Blob);
     });
+
+    it('rejects when the element cannot be captured instead of resolving undefined', async () => {
+      imageExporter = new ImageExporter(openmct);
+      const element = document.createElement('div');
+      document.body.appendChild(element);
+
+      // Simulate a capture failure (e.g. a tainted/cross-origin canvas) by
+      // denying the 2d context html2canvas relies on.
+      spyOn(HTMLCanvasElement.prototype, 'getContext').and.returnValue(null);
+
+      await expectAsync(
+        imageExporter.renderElement(element, {
+          imageType: 'png',
+          className: 's-status-taking-snapshot',
+          thumbnailSize: { width: 30, height: 30 }
+        })
+      ).toBeRejected();
+
+      element.remove();
+    });
   });
 });

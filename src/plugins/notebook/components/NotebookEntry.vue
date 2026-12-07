@@ -423,20 +423,28 @@ export default {
       event?.preventDefault();
       let updated = false;
 
-      await Promise.all(
-        Array.from(clipboardImages).map(async (clipboardImage) => {
-          const imageFile = clipboardImage.getAsFile();
-          const imageEmbed = await createNewImageEmbed(imageFile, this.openmct, imageFile?.name);
+      for (const clipboardImage of Array.from(clipboardImages)) {
+        const imageFile = clipboardImage.getAsFile();
+        try {
+          const imageEmbed = await createNewImageEmbed(
+            imageFile,
+            this.openmct,
+            imageFile?.name
+          );
 
           if (!this.entry.embeds) {
             this.entry.embeds = [];
           }
 
           this.entry.embeds.push(imageEmbed);
-
           updated = true;
-        })
-      );
+        } catch (error) {
+          console.error(`Unable to embed image ${imageFile?.name}`, error);
+          this.openmct.notifications.error(
+            `Unable to embed image ${imageFile?.name}; it was not added to the entry.`
+          );
+        }
+      }
 
       if (updated) {
         this.manageEmbedLayout();
@@ -517,22 +525,22 @@ export default {
       const imageUrl = dropEvent.dataTransfer.getData('URL');
       if (localImageDropped) {
         // local image(s) dropped from disk (file)
-        await Promise.all(
-          dataTransferFiles.map(async (file) => {
-            if (file.type.includes('image')) {
-              const imageData = file;
-              const imageEmbed = await createNewImageEmbed(
-                imageData,
-                this.openmct,
-                imageData?.name
-              );
+        for (const file of dataTransferFiles) {
+          if (file.type.includes('image')) {
+            try {
+              const imageEmbed = await createNewImageEmbed(file, this.openmct, file?.name);
               if (!this.entry.embeds) {
                 this.entry.embeds = [];
               }
               this.entry.embeds.push(imageEmbed);
+            } catch (error) {
+              console.error(`Unable to embed image ${file?.name}`, error);
+              this.openmct.notifications.error(
+                `Unable to embed image ${file?.name}; it was not added to the entry.`
+              );
             }
-          })
-        );
+          }
+        }
         this.manageEmbedLayout();
       } else if (imageUrl) {
         try {
@@ -552,18 +560,25 @@ export default {
       } else if (snapshotId.length) {
         // snapshot object
         const snapshot = this.snapshotContainer.getSnapshot(snapshotId);
-        if (!this.entry.embeds) {
-          this.entry.embeds = [];
-        }
-        this.entry.embeds.push(snapshot.embedObject);
-        this.snapshotContainer.removeSnapshot(snapshotId);
-
         const namespace = this.domainObject.identifier.namespace;
         const notebookImageDomainObject = updateNamespaceOfDomainObject(
           snapshot.notebookImageDomainObject,
           namespace
         );
-        saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
+        try {
+          // Persist the image before referencing it from the entry.
+          await saveNotebookImageDomainObject(this.openmct, notebookImageDomainObject);
+          if (!this.entry.embeds) {
+            this.entry.embeds = [];
+          }
+          this.entry.embeds.push(snapshot.embedObject);
+          this.snapshotContainer.removeSnapshot(snapshotId);
+        } catch (error) {
+          console.error('Unable to save snapshot image', error);
+          this.openmct.notifications.error(
+            'Unable to save snapshot image; it was not added to the entry and remains in the snapshot container.'
+          );
+        }
       } else if (domainObjectData) {
         // plain domain object
         const objectPath = JSON.parse(domainObjectData);
