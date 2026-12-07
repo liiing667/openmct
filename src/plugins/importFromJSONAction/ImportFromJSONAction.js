@@ -24,7 +24,13 @@ import { parseKeyString } from 'objectUtils';
 import { filter__proto__ } from 'utils/sanitization';
 import { v4 as uuid } from 'uuid';
 
+import ObjectGraphMigration from './objectGraphMigration.js';
+
 const IMPORT_FROM_JSON_ACTION_KEY = 'import.JSON';
+// How many objects to persist before yielding to the event loop so the
+// progress dialog can repaint.
+const UI_UPDATE_INTERVAL = 25;
+const MAX_MISSING_REFERENCES_IN_PREVIEW = 10;
 
 class ImportFromJSONAction {
   constructor(openmct) {
@@ -58,6 +64,7 @@ class ImportFromJSONAction {
 
     return domainObject !== undefined && this.openmct.composition.get(domainObject);
   }
+
   /**
    *
    * @param {Object} objectPath
@@ -65,51 +72,225 @@ class ImportFromJSONAction {
   invoke(objectPath) {
     this._showForm(objectPath[0]);
   }
-  /**
-   *
-   * @param {Object} object
-   * @param {Object} changes
-   */
 
+  /**
+   * Parse the selected file and open the import preview. Kept as the form's
+   * save handler so existing callers and tests can drive an import directly.
+   *
+   * @param {Object} object the import target (parent)
+   * @param {Object} changes form changes containing the selected file
+   * @returns {Promise<void>}
+   */
   onSave(object, changes) {
     const selectFile = changes.selectFile;
     const jsonTree = selectFile.body;
-    const objectTree = JSON.parse(jsonTree, filter__proto__);
+    let objectTree;
 
-    this._importObjectTree(object, objectTree);
+    try {
+      objectTree = JSON.parse(jsonTree, filter__proto__);
+    } catch (error) {
+      this.openmct.notifications.error(
+        'Invalid File: The selected file was either invalid JSON or was not formatted ' +
+          'properly for import into Open MCT.'
+      );
+
+      return Promise.reject(error);
+    }
+
+    return this._previewAndImport(object, objectTree);
+  }
+
+  /**
+   * Build the ID map and a preview summary without mutating or persisting
+   * anything, then present the preview dialog. The import only starts after
+   * the user confirms; cancelling the preview leaves the workspace untouched.
+   *
+   * @private
+   * @param {Object} domainObject import target
+   * @param {Object} objectTree parsed bundle ({ rootId, openmct })
+   * @returns {Promise<void>}
+   */
+  async _previewAndImport(domainObject, objectTree) {
+    let analysis;
+
+    try {
+      analysis = this._analyzeTree(objectTree, domainObject.identifier.namespace);
+    } catch (error) {
+      this._reportFailure('Import failed', error);
+
+      throw error;
+    }
+
+    return new Promise((resolve) => {
+      const previewDialog = this._showPreviewDialog(domainObject, analysis, {
+        onCancel: () => {
+          previewDialog.dismiss();
+          resolve();
+        },
+        onConfirm: () => {
+          previewDialog.dismiss();
+          this._importObjectTree(domainObject, analysis)
+            .then(resolve)
+            .catch(() => {
+              // Errors are surfaced to the user inside _importObjectTree.
+              resolve();
+            });
+        }
+      });
+    });
+  }
+
+  /**
+   * Analyze the bundle: generate fresh identifiers, rewrite only genuine
+   * references on a deep working copy, and collect missing dependencies.
+   * The parsed bundle itself is never mutated, so a cancelled import leaves
+   * no half-rewritten state.
+   *
+   * @private
+   * @param {Object} tree parsed bundle
+   * @param {string} newNamespace namespace of the import target
+   * @returns {{ idMap: Object, rootId: string, graph: Object,
+   *   migration: ObjectGraphMigration, objectCount: number,
+   *   missingReferences: Array, externalReferences: Array }}
+   */
+  _analyzeTree(tree, newNamespace) {
+    const idMap = this._generateIdMap(tree, newNamespace);
+    const graphNamespaces = new Set(
+      Object.keys(tree.openmct).map((keyString) => parseKeyString(keyString).namespace)
+    );
+    const migration = new ObjectGraphMigration(
+      this.openmct,
+      idMap,
+      Array.from(graphNamespaces)
+    );
+
+    const workingGraph = JSON.parse(JSON.stringify(tree.openmct), filter__proto__);
+    const graph = migration.migrateGraph(workingGraph);
+    const rootId = idMap[tree.rootId] ?? tree.rootId;
+
+    const missingReferences = migration.missingReferences.filter(({ identifier }) =>
+      graphNamespaces.has(parseKeyString(identifier).namespace)
+    );
+    const externalReferences = migration.missingReferences.filter(
+      ({ identifier }) => !graphNamespaces.has(parseKeyString(identifier).namespace)
+    );
+
+    return {
+      idMap,
+      rootId,
+      graph,
+      migration,
+      objectCount: Object.keys(graph).length,
+      missingReferences,
+      externalReferences
+    };
   }
 
   /**
    * @private
-   * @param {Object} parent
-   * @param {Object} tree
-   * @param {Object} seen
-   * @param {Array} objectsToCreate tracks objects from import json that will need to be created
    */
-  _deepInstantiate(parent, tree, seen, objectsToCreate) {
-    const objectIdentifiers = this._getObjectReferenceIds(parent);
+  _showPreviewDialog(domainObject, analysis, { onCancel, onConfirm }) {
+    const rootModel = analysis.graph[analysis.rootId];
+    const missingCount = analysis.missingReferences.length;
+    const externalCount = analysis.externalReferences.length;
+    const referenceLines = analysis.missingReferences
+      .slice(0, MAX_MISSING_REFERENCES_IN_PREVIEW)
+      .map(
+        (reference) =>
+          `\u2022 ${reference.identifier} (referenced by ${reference.owner} in ` +
+          `${reference.location})`
+      )
+      .join('\n');
+    const overflowNote =
+      analysis.missingReferences.length > MAX_MISSING_REFERENCES_IN_PREVIEW
+        ? `\n\u2026and ${
+            analysis.missingReferences.length - MAX_MISSING_REFERENCES_IN_PREVIEW
+          } more.`
+        : '';
 
-    if (objectIdentifiers.length) {
-      const parentId = this.openmct.objects.makeKeyString(parent.identifier);
-      seen.push(parentId);
+    const summaryLines = [
+      `Root object: ${rootModel?.name ?? analysis.rootId}`,
+      `Objects in bundle: ${analysis.objectCount}`,
+      `Import location: ${this.openmct.objects.makeKeyString(domainObject.identifier)}`
+    ];
 
-      for (const childId of objectIdentifiers) {
-        const keystring = this.openmct.objects.makeKeyString(childId);
-        if (!tree[keystring] || seen.includes(keystring)) {
-          continue;
+    if (externalCount > 0) {
+      summaryLines.push(
+        `${externalCount} external link${externalCount === 1 ? '' : 's'} will be preserved.`
+      );
+    }
+
+    if (missingCount > 0) {
+      summaryLines.push(
+        '',
+        `Warning: ${missingCount} reference${
+          missingCount === 1 ? '' : 's'
+        } could not be resolved inside this bundle. The affected objects will be imported ` +
+          `with the missing references preserved so they can be repaired later.`,
+        '',
+        referenceLines + overflowNote
+      );
+    } else {
+      summaryLines.push('', 'All internal references resolve within the bundle.');
+    }
+
+    return this.openmct.overlays.dialog({
+      iconClass: missingCount > 0 ? 'alert' : 'info',
+      title: 'Import preview',
+      message: summaryLines.join('\n'),
+      buttons: [
+        {
+          label: 'Cancel',
+          callback: onCancel
+        },
+        {
+          label: 'Import',
+          emphasis: true,
+          callback: onConfirm
         }
+      ]
+    });
+  }
 
-        const newModel = tree[keystring];
-        delete newModel.persisted;
+  /**
+   * Walk the reachable portion of the migrated graph to determine the exact
+   * set of objects that must be persisted. A shared object reachable through
+   * several paths is collected exactly once, preserving shared references.
+   *
+   * @private
+   * @param {Object} rootModel migrated root model
+   * @param {Object<string, Object>} graph migrated graph keyed by new key string
+   * @returns {Object[]} models to persist, root first
+   */
+  _collectObjectsToCreate(rootModel, graph) {
+    const objectsToCreate = [];
+    const seen = new Set();
 
-        objectsToCreate.push(newModel);
+    const visit = (model) => {
+      if (!model) {
+        return;
+      }
 
-        // make sure there weren't any errors saving
-        if (newModel) {
-          this._deepInstantiate(newModel, tree, seen, objectsToCreate);
+      const keyString = this.openmct.objects.makeKeyString(model.identifier);
+      if (seen.has(keyString)) {
+        return;
+      }
+
+      seen.add(keyString);
+      delete model.persisted;
+      objectsToCreate.push(model);
+
+      for (const childId of this._getObjectReferenceIds(model)) {
+        const childKeyString = this.openmct.objects.makeKeyString(childId);
+        if (graph[childKeyString]) {
+          visit(graph[childKeyString]);
         }
       }
-    }
+    };
+
+    visit(rootModel);
+
+    return objectsToCreate;
   }
 
   /**
@@ -148,12 +329,14 @@ class ImportFromJSONAction {
   }
 
   /**
-   * Generates a map of old IDs to new IDs for efficient lookup during tree walking.
-   * This function considers cases where original namespaces are blank and updates those IDs as well.
+   * Generates a map of old IDs to new IDs. When an old ID uses a blank
+   * namespace, the non-namespaced key string is mapped as well so references
+   * written without a namespace still resolve.
    *
+   * @private
    * @param {Object} tree - The object tree containing the old IDs.
    * @param {string} newNamespace - The namespace for the new IDs.
-   * @returns {Object} A map of old IDs to new IDs.
+   * @returns {Object} A map of old ID key strings to new ID key strings.
    */
   _generateIdMap(tree, newNamespace) {
     const idMap = {};
@@ -167,13 +350,10 @@ class ImportFromJSONAction {
       };
       const newIdKeyString = this.openmct.objects.makeKeyString(newId);
 
-      // Update the map with the old and new ID key strings.
       idMap[oldIdKey] = newIdKeyString;
 
-      // If the old namespace is blank, also map the non-namespaced ID.
       if (!oldId.namespace) {
-        const nonNamespacedOldIdKey = oldId.key;
-        idMap[nonNamespacedOldIdKey] = newIdKeyString;
+        idMap[oldId.key] = newIdKeyString;
       }
     }
 
@@ -181,165 +361,194 @@ class ImportFromJSONAction {
   }
 
   /**
-   * Walks through the object tree and updates IDs according to the provided ID map.
-   * @param {Object} obj - The current object being visited in the tree.
-   * @param {Object} idMap - A map of old IDs to new IDs for rewriting.
-   * @param {Object} importDialog - Optional progress dialog for import.
-   * @returns {Promise<Object>} The object with updated IDs.
+   * Open a progress dialog with a working Cancel button. The returned handle
+   * exposes an AbortSignal so the persistence loop can stop at the next
+   * safe boundary and a `cancelled` flag for post-dialog cleanup.
+   *
+   * @private
+   * @param {string} message
+   * @param {string} title
+   * @returns {{ dialog: Object, signal: AbortSignal, cancelled: boolean, dismiss: Function }}
    */
-  async _walkAndRewriteIds(obj, idMap, importDialog) {
-    // How many rewrites to do before yielding to the event loop
-    const UI_UPDATE_INTERVAL = 300;
-    // The percentage of the progress dialog to allocate to rewriting IDs
-    const PERCENT_OF_DIALOG = 80;
-    if (obj === null || obj === undefined) {
-      return obj;
-    }
+  _openProgressDialog(message, title) {
+    const abortController = new AbortController();
+    const handle = {
+      cancelled: false,
+      signal: abortController.signal,
+      dismiss: () => {}
+    };
 
-    if (typeof obj === 'string') {
-      const possibleId = idMap[obj];
-      if (possibleId) {
-        return possibleId;
-      } else {
-        return obj;
-      }
-    }
-
-    if (Object.hasOwn(obj, 'key') && Object.hasOwn(obj, 'namespace')) {
-      const oldId = this.openmct.objects.makeKeyString(obj);
-      const possibleId = idMap[oldId];
-
-      if (possibleId) {
-        const newIdParts = possibleId.split(':');
-        if (newIdParts.length >= 2) {
-          // new ID is namespaced, so update both the namespace and key
-          obj.namespace = newIdParts[0];
-          obj.key = newIdParts[1];
-        } else {
-          // old ID was not namespaced, so update the key only
-          obj.namespace = '';
-          obj.key = newIdParts[0];
-        }
-      }
-      return obj;
-    }
-
-    if (Array.isArray(obj)) {
-      for (let i = 0; i < obj.length; i++) {
-        obj[i] = await this._walkAndRewriteIds(obj[i], idMap); // Process each item in the array
-      }
-      return obj;
-    }
-
-    if (typeof obj === 'object') {
-      const newObj = {};
-
-      const keys = Object.keys(obj);
-      let processedCount = 0;
-      for (const key of keys) {
-        const value = obj[key];
-        const possibleId = idMap[key];
-        const newKey = possibleId || key;
-
-        newObj[newKey] = await this._walkAndRewriteIds(value, idMap);
-
-        // Optionally update the importDialog here, after each property has been processed
-        if (importDialog) {
-          processedCount++;
-          if (processedCount % UI_UPDATE_INTERVAL === 0) {
-            // yield to the event loop to allow the UI to update
-            await new Promise((resolve) => setTimeout(resolve, 0));
-            const percentPersisted = Math.ceil(PERCENT_OF_DIALOG * (processedCount / keys.length));
-            const message = `Rewriting ${processedCount} of ${keys.length} imported objects.`;
-            importDialog.updateProgress(percentPersisted, message);
+    const dialog = this.openmct.overlays.progressDialog({
+      progressPerc: 0,
+      message,
+      iconClass: 'info',
+      title,
+      buttons: [
+        {
+          label: 'Cancel',
+          callback: () => {
+            handle.cancelled = true;
+            abortController.abort();
           }
         }
-      }
-
-      return newObj;
-    }
-
-    // Return the input as-is for types that are not objects, strings, or arrays
-    return obj;
-  }
-
-  /**
-   * @private
-   * @param {Object} tree
-   * @returns {Promise<Object>}
-   */
-  async _generateNewIdentifiers(tree, newNamespace, importDialog) {
-    const idMap = this._generateIdMap(tree, newNamespace);
-    tree.rootId = idMap[tree.rootId];
-    tree.openmct = await this._walkAndRewriteIds(tree.openmct, idMap, importDialog);
-    return tree;
-  }
-  /**
-   * @private
-   * @param {Object} domainObject
-   * @param {Object} objTree
-   */
-  async _importObjectTree(domainObject, objTree) {
-    // make rewriting objects IDs 80% of the progress bar
-    const importDialog = this.openmct.overlays.progressDialog({
-      progressPerc: 0,
-      message: `Importing ${Object.keys(objTree.openmct).length} objects`,
-      iconClass: 'info',
-      title: 'Importing'
+      ]
     });
-    const objectsToCreate = [];
-    const namespace = domainObject.identifier.namespace;
-    const tree = await this._generateNewIdentifiers(objTree, namespace, importDialog);
-    const rootId = tree.rootId;
 
-    const rootObj = tree.openmct[rootId];
-    delete rootObj.persisted;
-    objectsToCreate.push(rootObj);
-    if (this.openmct.composition.checkPolicy(domainObject, rootObj)) {
-      this._deepInstantiate(rootObj, tree.openmct, [], objectsToCreate);
+    handle.dialog = dialog;
+    handle.dismiss = () => dialog.dismiss();
+    handle.updateProgress = (percent, text) => dialog.updateProgress(percent, text);
 
-      try {
-        let persistedObjects = 0;
-        // make saving objects objects 20% of the progress bar
-        await Promise.all(
-          objectsToCreate.map(async (objectToCreate) => {
-            persistedObjects++;
-            const percentPersisted =
-              Math.ceil(20 * (persistedObjects / objectsToCreate.length)) + 80;
-            const message = `Saving ${persistedObjects} of ${objectsToCreate.length} imported objects.`;
-            importDialog.updateProgress(percentPersisted, message);
-            await this._instantiate(objectToCreate);
-          })
-        );
-      } catch (error) {
-        this.openmct.notifications.error('Error saving objects');
+    return handle;
+  }
 
-        throw error;
-      } finally {
-        importDialog.dismiss();
+  /**
+   * Persist the analyzed graph atomically: either every reachable object is
+   * saved and the root is attached to the target's composition, or the
+   * partial work is rolled back and the target is never mutated. The whole
+   * operation is cancellable through the progress dialog.
+   *
+   * @private
+   * @param {Object} domainObject import target
+   * @param {Object} analysis result of {@link _analyzeTree}
+   */
+  async _importObjectTree(domainObject, analysis) {
+    const { graph, rootId } = analysis;
+    const rootObj = graph[rootId];
+    const progressHandle = this._openProgressDialog(
+      `Importing ${analysis.objectCount} objects`,
+      'Importing'
+    );
+    const persistedModels = [];
+
+    try {
+      if (!this.openmct.composition.checkPolicy(domainObject, rootObj)) {
+        this._showCannotImportDialog();
+
+        return;
       }
 
+      const objectsToCreate = this._collectObjectsToCreate(rootObj, graph);
+
+      for (let index = 0; index < objectsToCreate.length; index++) {
+        if (progressHandle.signal.aborted) {
+          const abortError = new Error('Import cancelled by user.');
+          abortError.name = 'AbortError';
+          abortError.persistedModels = persistedModels;
+          throw abortError;
+        }
+
+        const model = objectsToCreate[index];
+        // eslint-disable-next-line no-await-in-loop
+        await this._instantiate(model);
+        persistedModels.push(model);
+
+        if (index % UI_UPDATE_INTERVAL === 0 || index === objectsToCreate.length - 1) {
+          // Yield so the progress dialog can repaint and Cancel clicks are
+          // processed between saves rather than at the end of the loop.
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const percent = Math.ceil((100 * (index + 1)) / objectsToCreate.length);
+          progressHandle.updateProgress(
+            percent,
+            `Saving ${index + 1} of ${objectsToCreate.length} imported objects.`
+          );
+        }
+      }
+
+      // The parent composition is mutated only after every object persisted,
+      // so a failure can never leave the tree pointing at half of a bundle.
       const compositionCollection = this.openmct.composition.get(domainObject);
-      let domainObjectKeyString = this.openmct.objects.makeKeyString(domainObject.identifier);
+      const domainObjectKeyString = this.openmct.objects.makeKeyString(domainObject.identifier);
       this.openmct.objects.mutate(rootObj, 'location', domainObjectKeyString);
       compositionCollection.add(rootObj);
-    } else {
-      importDialog.dismiss();
-      const cannotImportDialog = this.openmct.overlays.dialog({
-        iconClass: 'alert',
-        message: "We're sorry, but you cannot import that object type into this object.",
-        buttons: [
-          {
-            label: 'Ok',
-            emphasis: true,
-            callback: function () {
-              cannotImportDialog.dismiss();
-            }
-          }
-        ]
-      });
+    } catch (error) {
+      await this._rollback(persistedModels);
+
+      if (error.name === 'AbortError') {
+        this.openmct.notifications.alert('Import cancelled. No objects were imported.');
+      } else {
+        this._reportFailure('Error saving imported objects', error);
+      }
+
+      throw error;
+    } finally {
+      progressHandle.dismiss();
     }
   }
+
+  /**
+   * Remove objects already created during a failed/cancelled import when the
+   * persistence provider supports deletion. This is best effort: providers
+   * without a delete API keep the created objects, but the parent is never
+   * mutated on failure, so no half-bundle is ever attached to the object tree.
+   *
+   * @private
+   * @param {Object[]} persistedModels
+   */
+  async _rollback(persistedModels) {
+    for (const model of persistedModels) {
+      const provider = this.openmct.objects.getProvider(model.identifier);
+
+      if (provider && typeof provider.delete === 'function') {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await provider.delete(model);
+        } catch (rollbackError) {
+          console.warn(
+            `Unable to roll back imported object ${this.openmct.objects.makeKeyString(
+              model.identifier
+            )}:`,
+            rollbackError
+          );
+        }
+      }
+    }
+  }
+
+  _showCannotImportDialog() {
+    const cannotImportDialog = this.openmct.overlays.dialog({
+      iconClass: 'alert',
+      message: "We're sorry, but you cannot import that object type into this object.",
+      buttons: [
+        {
+          label: 'Ok',
+          emphasis: true,
+          callback: function () {
+            cannotImportDialog.dismiss();
+          }
+        }
+      ]
+    });
+  }
+
+  /**
+   * Surface an import failure as a failure notification. Missing dependency
+   * errors include the list of unresolved references.
+   *
+   * @private
+   * @param {string} title
+   * @param {Error} error
+   */
+  _reportFailure(title, error) {
+    let message = error?.message ?? String(error);
+
+    if (error?.missingReferences?.length) {
+      const details = error.missingReferences
+        .slice(0, MAX_MISSING_REFERENCES_IN_PREVIEW)
+        .map(
+          (reference) =>
+            `${reference.identifier} (in ${reference.owner} at ${reference.location})`
+        )
+        .join('; ');
+      message = `${message} Unresolved references: ${details}`;
+    }
+
+    this.openmct.notifications.error({
+      title,
+      message
+    });
+  }
+
   /**
    * @private
    * @param {Object} model
@@ -374,10 +583,11 @@ class ImportFromJSONAction {
     };
 
     this.openmct.forms.showForm(formStructure).then((changes) => {
-      let onSave = this.onSave.bind(this);
+      const onSave = this.onSave.bind(this);
       onSave(domainObject, changes);
     });
   }
+
   /**
    * @private
    * @param {Object} data
@@ -400,7 +610,8 @@ class ImportFromJSONAction {
 
     if (!success) {
       this.openmct.notifications.error(
-        'Invalid File: The selected file was either invalid JSON or was not formatted properly for import into Open MCT.'
+        'Invalid File: The selected file was either invalid JSON or was not formatted ' +
+          'properly for import into Open MCT.'
       );
     }
 

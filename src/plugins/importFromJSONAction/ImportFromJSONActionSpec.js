@@ -112,6 +112,14 @@ describe('The import JSON action', function () {
 
   it('protects against prototype pollution', (done) => {
     spyOn(openmct.forms, 'showForm').and.callFake(returnResponseWithPrototypePollution);
+    // The new flow shows an import preview; confirm it automatically so the
+    // bundle is still imported end to end in this headless spec.
+    spyOn(openmct.overlays, 'dialog').and.callFake((options) => {
+      const dialog = { dismiss: () => {} };
+      options.buttons[1].callback();
+
+      return dialog;
+    });
 
     unObserve = openmct.objects.observe(folderObject, '*', callback);
 
@@ -195,6 +203,13 @@ describe('The import JSON action', function () {
         dismiss: () => {}
       };
     });
+    spyOn(openmct.overlays, 'dialog').and.callFake((options) => {
+      const dialog = { dismiss: () => {} };
+      // Confirm the import preview immediately.
+      options.buttons[1].callback();
+
+      return dialog;
+    });
     try {
       await importFromJSONAction.onSave(targetDomainObject, {
         selectFile: { body: JSON.stringify(incomingObject) }
@@ -208,5 +223,171 @@ describe('The import JSON action', function () {
     } catch (error) {
       fail(error);
     }
+  });
+
+  it('rewrites real references but leaves ordinary text equal to an old id untouched', async () => {
+    const oldChildId = '9f6c2d21-5ec8-434c-9fe8-31614ae6d7e6';
+    const incomingObject = {
+      openmct: {
+        '7323f02a-06ac-438d-bd58-6d6e33b8741e': {
+          name: oldChildId, // ordinary name that happens to equal a real id
+          type: 'folder',
+          composition: [
+            {
+              key: oldChildId,
+              namespace: ''
+            }
+          ],
+          configuration: {
+            notes: `See ${oldChildId} in the documentation.`
+          },
+          modified: 1710843256162,
+          location: 'mine',
+          identifier: {
+            namespace: '',
+            key: '7323f02a-06ac-438d-bd58-6d6e33b8741e'
+          }
+        },
+        [oldChildId]: {
+          name: 'Some Clock',
+          type: 'clock',
+          configuration: {},
+          modified: 1710843256152,
+          location: '7323f02a-06ac-438d-bd58-6d6e33b8741e',
+          identifier: {
+            namespace: '',
+            key: oldChildId
+          }
+        }
+      },
+      rootId: '7323f02a-06ac-438d-bd58-6d6e33b8741e'
+    };
+
+    const targetDomainObject = {
+      identifier: {
+        namespace: 'starJones',
+        key: '84438cda-a071-48d1-b9bf-d77bd53e59ba'
+      },
+      type: 'folder'
+    };
+    const savedModels = [];
+    spyOn(openmct.objects, 'save').and.callFake((model) => {
+      savedModels.push(model);
+
+      return Promise.resolve(model);
+    });
+    spyOn(openmct.overlays, 'progressDialog').and.callFake(() => ({
+      updateProgress: () => {},
+      dismiss: () => {}
+    }));
+    spyOn(openmct.overlays, 'dialog').and.callFake((options) => {
+      const dialog = { dismiss: () => {} };
+      options.buttons[1].callback();
+
+      return dialog;
+    });
+
+    await importFromJSONAction.onSave(targetDomainObject, {
+      selectFile: { body: JSON.stringify(incomingObject) }
+    });
+
+    const root = savedModels.find((model) => model.type === 'folder');
+    const clock = savedModels.find((model) => model.type === 'clock');
+
+    // Ordinary content is preserved verbatim...
+    expect(root.name).toBe(oldChildId);
+    expect(root.configuration.notes).toBe(`See ${oldChildId} in the documentation.`);
+    // ...while the genuine composition reference is rewritten.
+    expect(root.composition.length).toBe(1);
+    expect(openmct.objects.areIdsEqual(root.composition[0], clock.identifier)).toBeTrue();
+    expect(clock.identifier.namespace).toBe('starJones');
+  });
+
+  it('surfaces missing internal references in the preview and preserves them', async () => {
+    const incomingObject = {
+      openmct: {
+        root: {
+          name: 'Root',
+          type: 'folder',
+          composition: [
+            {
+              key: 'missing-child',
+              namespace: ''
+            }
+          ],
+          location: 'mine',
+          identifier: {
+            namespace: '',
+            key: 'root'
+          }
+        }
+      },
+      rootId: 'root'
+    };
+
+    const targetDomainObject = {
+      identifier: { namespace: 'starJones', key: 'target' },
+      type: 'folder'
+    };
+    const savedModels = [];
+    spyOn(openmct.objects, 'save').and.callFake((model) => {
+      savedModels.push(model);
+
+      return Promise.resolve(model);
+    });
+    spyOn(openmct.overlays, 'progressDialog').and.callFake(() => ({
+      updateProgress: () => {},
+      dismiss: () => {}
+    }));
+    let previewOptions;
+    spyOn(openmct.overlays, 'dialog').and.callFake((options) => {
+      previewOptions = options;
+      const dialog = { dismiss: () => {} };
+      options.buttons[1].callback();
+
+      return dialog;
+    });
+
+    await importFromJSONAction.onSave(targetDomainObject, {
+      selectFile: { body: JSON.stringify(incomingObject) }
+    });
+
+    expect(previewOptions.iconClass).toBe('alert');
+    expect(previewOptions.message).toContain('missing-child');
+    const root = savedModels.find((model) => model.type === 'folder');
+    expect(root.composition).toEqual([{ key: 'missing-child', namespace: '' }]);
+  });
+
+  it('does not persist anything when the import preview is cancelled', async () => {
+    const incomingObject = {
+      openmct: {
+        root: {
+          name: 'Root',
+          type: 'folder',
+          composition: [],
+          location: 'mine',
+          identifier: { namespace: '', key: 'root' }
+        }
+      },
+      rootId: 'root'
+    };
+
+    const targetDomainObject = {
+      identifier: { namespace: 'starJones', key: 'target' },
+      type: 'folder'
+    };
+    spyOn(openmct.objects, 'save');
+    spyOn(openmct.overlays, 'dialog').and.callFake((options) => {
+      const dialog = { dismiss: () => {} };
+      options.buttons[0].callback(); // Cancel
+
+      return dialog;
+    });
+
+    await importFromJSONAction.onSave(targetDomainObject, {
+      selectFile: { body: JSON.stringify(incomingObject) }
+    });
+
+    expect(openmct.objects.save).not.toHaveBeenCalled();
   });
 });

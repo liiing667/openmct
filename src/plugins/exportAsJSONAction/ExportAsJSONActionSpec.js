@@ -386,4 +386,99 @@ describe('Export as JSON plugin', () => {
 
     exportAsJSONAction.invoke([parent]);
   });
+
+  it('reports missing dependencies and saves nothing when a deep read fails', async () => {
+    const parent = {
+      composition: [
+        {
+          key: 'deep-child',
+          namespace: ''
+        }
+      ],
+      identifier: {
+        key: 'parent',
+        namespace: ''
+      },
+      name: 'Parent',
+      type: 'folder',
+      modified: 1503598129176,
+      location: 'mine',
+      persisted: 1503598129176
+    };
+
+    spyOn(openmct.composition, 'get').and.returnValue({
+      load: () => Promise.reject(new Error('deep read failed'))
+    });
+    spyOn(openmct.overlays, 'progressDialog').and.callFake(() => ({
+      show: () => {},
+      updateProgress: () => {},
+      dismiss: () => {},
+      buttons: [{ callback: () => {} }]
+    }));
+    spyOn(openmct.notifications, 'error');
+    spyOn(exportAsJSONAction, 'saveAs');
+
+    await exportAsJSONAction.invoke([parent]);
+
+    expect(openmct.notifications.error).toHaveBeenCalled();
+    const failure = openmct.notifications.error.calls.mostRecent().args[0];
+    expect(failure.title).toContain('missing dependencies');
+    expect(failure.message).toContain('deep-child');
+    expect(exportAsJSONAction.saveAs).not.toHaveBeenCalled();
+  });
+
+  it('does not rewrite ordinary text that happens to match a linked object id', async () => {
+    const parent = {
+      composition: [
+        {
+          key: 'external-1',
+          namespace: ''
+        }
+      ],
+      identifier: {
+        key: 'parent',
+        namespace: ''
+      },
+      name: 'Notes about external-1',
+      type: 'folder',
+      configuration: { docs: 'prose mentioning external-1' },
+      modified: 1503598129176,
+      location: 'mine',
+      persisted: 1503598129176
+    };
+
+    const external = {
+      composition: [],
+      identifier: {
+        key: 'external-1',
+        namespace: ''
+      },
+      name: 'external-1',
+      type: 'folder',
+      modified: 1503598132428,
+      location: 'outsideOfTree',
+      persisted: 1503598132428
+    };
+
+    spyOn(openmct.composition, 'get').and.returnValue({
+      load: () => Promise.resolve([external])
+    });
+    spyOn(openmct.overlays, 'progressDialog').and.callFake(() => ({
+      show: () => {},
+      updateProgress: () => {},
+      dismiss: () => {},
+      buttons: [{ callback: () => {} }]
+    }));
+
+    const bundle = await new Promise((resolve) => {
+      spyOn(exportAsJSONAction, 'saveAs').and.callFake((completedTree) => resolve(completedTree));
+      exportAsJSONAction.invoke([parent]);
+    });
+
+    const exportedParent = bundle.openmct.parent;
+    expect(exportedParent.name).toBe('Notes about external-1');
+    expect(exportedParent.configuration.docs).toBe('prose mentioning external-1');
+    // The genuine composition reference must point at the copied object.
+    expect(exportedParent.composition[0].key).not.toBe('external-1');
+  });
 });
