@@ -75,6 +75,78 @@ describe('Transaction Class', () => {
       .finally(done);
   });
 
+  it('commit(), keeps every object pending when a save fails', async () => {
+    const mockDomainObjects = createMockDomainObjects(3);
+    mockDomainObjects.forEach(transaction.add.bind(transaction));
+
+    spyOn(objectAPI, 'save').and.callFake((object) => {
+      if (object === mockDomainObjects[1]) {
+        return Promise.reject(new Error('second object failed'));
+      }
+
+      return Promise.resolve(true);
+    });
+
+    let error;
+
+    try {
+      await transaction.commit();
+    } catch (commitError) {
+      error = commitError;
+    }
+
+    expect(error).toBeDefined();
+    expect(error.transactionFailures.length).toEqual(1);
+    expect(error.transactionFailures[0].object).toEqual(mockDomainObjects[1]);
+    expect(Object.keys(transaction.dirtyObjects).length).toEqual(3);
+
+    const result = transaction.getLastCommitResult();
+    expect(result.saved.length).toEqual(2);
+    expect(result.failed.length).toEqual(1);
+    expect(transaction.hasPendingChanges()).toBe(true);
+  });
+
+  it('commit(), retries a failed work unit and clears it after success', async () => {
+    const mockDomainObjects = createMockDomainObjects(3);
+    let shouldFail = true;
+    mockDomainObjects.forEach(transaction.add.bind(transaction));
+
+    spyOn(objectAPI, 'save').and.callFake((object) => {
+      if (shouldFail && object === mockDomainObjects[1]) {
+        return Promise.reject(new Error('second object failed'));
+      }
+
+      return Promise.resolve(true);
+    });
+
+    await transaction.commit().catch(() => {});
+    expect(Object.keys(transaction.dirtyObjects).length).toEqual(3);
+
+    shouldFail = false;
+    await transaction.commit();
+
+    expect(Object.keys(transaction.dirtyObjects).length).toEqual(0);
+    expect(transaction.getLastCommitResult().failed.length).toEqual(0);
+  });
+
+  it('cancel(), keeps objects pending when a refresh fails', async () => {
+    const mockDomainObjects = createMockDomainObjects(2);
+    mockDomainObjects.forEach(transaction.add.bind(transaction));
+
+    spyOn(objectAPI, 'refresh').and.callFake((object) => {
+      if (object === mockDomainObjects[1]) {
+        return Promise.reject(new Error('refresh failed'));
+      }
+
+      return Promise.resolve(object);
+    });
+
+    await transaction.cancel().catch(() => {});
+
+    expect(Object.keys(transaction.dirtyObjects).length).toEqual(1);
+    expect(transaction.getPendingObjects()[0]).toEqual(mockDomainObjects[1]);
+  });
+
   it('getDirtyObject(), returns correct dirtyObject', () => {
     const mockDomainObjects = createMockDomainObjects();
     transaction.add(mockDomainObjects[0]);

@@ -172,6 +172,52 @@ describe('The Object API', () => {
           });
         });
       });
+
+      describe('Preserves local work on persistence conflict', () => {
+        let persistedTimestamp;
+
+        beforeEach(() => {
+          persistedTimestamp = Date.now() - FIFTEEN_MINUTES;
+          mockDomainObject.persisted = persistedTimestamp;
+          mockDomainObject.modified = Date.now();
+          openmct.notifications.error = jasmine.createSpy('error');
+          mockProvider.update.and.returnValue(
+            Promise.reject(new openmct.objects.errors.Conflict('Test Conflict error'))
+          );
+        });
+
+        afterEach(() => {
+          if (objectAPI.isTransactionActive()) {
+            objectAPI.endTransaction();
+          }
+        });
+
+        it('keeps local modifications and the transaction pending', async () => {
+          objectAPI.startTransaction();
+          objectAPI.mutate(mockDomainObject, 'name', 'local name');
+
+          await objectAPI.transaction.commit().catch(() => {});
+
+          expect(mockDomainObject.name).toEqual('local name');
+          expect(mockDomainObject.persisted).toEqual(persistedTimestamp);
+          expect(objectAPI.isTransactionActive()).toBe(true);
+          expect(objectAPI.transaction.getPendingObjects().length).toEqual(1);
+        });
+
+        it('allows the conflict to be re-adjudicated and retried', async () => {
+          objectAPI.startTransaction();
+          objectAPI.mutate(mockDomainObject, 'name', 'local name');
+
+          await objectAPI.transaction.commit().catch(() => {});
+          expect(objectAPI.transaction.getPendingObjects().length).toEqual(1);
+
+          mockProvider.update.and.returnValue(Promise.resolve(true));
+          await objectAPI.transaction.commit();
+
+          expect(objectAPI.transaction.getPendingObjects().length).toEqual(0);
+          expect(mockProvider.update.calls.count()).toEqual(2);
+        });
+      });
     });
   });
 

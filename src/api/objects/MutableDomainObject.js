@@ -125,7 +125,13 @@ class MutableDomainObject {
   $refresh(model) {
     //TODO: Currently we are updating the entire object.
     // In the future we could update a specific property of the object using the 'path' parameter.
+    const oldModel = JSON.parse(JSON.stringify(this));
     this._globalEventEmitter.emit(qualifiedEventName(this, '$_synchronize_model'), model);
+
+    // A refresh can change composition or other structurally significant
+    // fields. Emit the general mutation event as well so composition providers
+    // and views can reconcile the same way they do for an explicit $set.
+    this._globalEventEmitter.emit(ANY_OBJECT_EVENT, this, oldModel);
 
     //Emit wildcard event, with path so that callback knows what changed
     this._globalEventEmitter.emit(qualifiedEventName(this, '*'), this);

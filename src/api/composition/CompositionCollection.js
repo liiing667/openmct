@@ -20,7 +20,7 @@
  * at runtime from the About dialog for additional information.
  *****************************************************************************/
 
-import { isIdentifier } from '../objects/object-utils';
+import { isIdentifier, parseKeyString } from '../objects/object-utils';
 
 /**
  * @typedef {import('openmct').DomainObject} DomainObject
@@ -62,6 +62,7 @@ export default class CompositionCollection {
   #publicAPI;
   #listeners;
   #mutables;
+  #trackedChildren;
   /**
    * @constructor
    * @param {DomainObject} domainObject the domain object
@@ -87,6 +88,11 @@ export default class CompositionCollection {
     this.onProviderAdd = this.#onProviderAdd.bind(this);
     this.onProviderRemove = this.#onProviderRemove.bind(this);
     this.#mutables = {};
+    // Tracks children which have already been emitted for this collection.
+    // Keeping this state makes add/remove idempotent, which matters when a
+    // composition is observed from more than one place and when a mutation is
+    // replayed as part of a cancel or retry.
+    this.#trackedChildren = new Map();
 
     if (this.domainObject.isMutable) {
       this.returnMutables = true;
@@ -111,7 +117,15 @@ export default class CompositionCollection {
       throw new Error('Event not supported by composition: ' + event);
     }
 
-    if (this.#provider.on && this.#provider.off) {
+    // A single provider subscription is enough no matter how many consumers
+    // are listening on this collection. Registering one provider listener per
+    // `on()` call would make a single provider event fan out once per consumer
+    // via every duplicate provider callback.
+    if (
+      this.#listeners[event].length === 0 &&
+      this.#provider.on &&
+      this.#provider.off
+    ) {
       if (event === 'add') {
         this.#provider.on(this.domainObject, 'add', this.onProviderAdd, this);
       }
@@ -189,13 +203,18 @@ export default class CompositionCollection {
 
       this.#provider.add(this.domainObject, child.identifier);
     } else {
-      if (this.returnMutables && this.#publicAPI.objects.supportsMutation(child.identifier)) {
-        let keyString = this.#publicAPI.objects.makeKeyString(child.identifier);
+      const keyString = this.#keyStringFor(child);
 
+      if (this.#trackedChildren.has(keyString)) {
+        return;
+      }
+
+      if (this.returnMutables && this.#publicAPI.objects.supportsMutation(child.identifier)) {
         child = this.#publicAPI.objects.toMutable(child);
         this.#mutables[keyString] = child;
       }
 
+      this.#trackedChildren.set(keyString, child);
       this.#emit('add', child);
     }
   }
@@ -208,7 +227,6 @@ export default class CompositionCollection {
    * @name load
    */
   async load(abortSignal) {
-    this.#cleanUpMutables();
     const children = await this.#provider.load(this.domainObject);
     const childObjects = await Promise.all(
       children.map((child) => {
@@ -219,7 +237,35 @@ export default class CompositionCollection {
         }
       })
     );
-    childObjects.forEach((child) => this.add(child, true));
+    const loadedObjects = childObjects.filter((child) => child !== undefined && child !== null);
+    const previousKeys = [...this.#trackedChildren.keys()];
+    const loadedKeys = loadedObjects.map((child) => this.#keyStringFor(child));
+
+    // Reconcile removals first. This makes a reload authoritative and avoids
+    // leaving stale children behind when a composition was modified elsewhere.
+    previousKeys
+      .filter((keyString) => !loadedKeys.includes(keyString))
+      .forEach((keyString) => this.remove(parseKeyString(keyString), true));
+
+    loadedObjects.forEach((child) => this.add(child, true));
+
+    // A reload may only change the order of children. In that case the
+    // add/remove reconciliation above is a no-op, so emit an explicit reorder
+    // to give observers the same single, complete result they would get from
+    // an interactive reorder.
+    if (previousKeys.length === loadedKeys.length) {
+      const previousKeySet = new Set(previousKeys);
+      const sameChildren = loadedKeys.every((keyString) => previousKeySet.has(keyString));
+      const orderChanged = previousKeys.some(
+        (keyString, index) => keyString !== loadedKeys[index]
+      );
+
+      if (sameChildren && orderChanged) {
+        this.#emit('reorder', this.#reorderPlan(previousKeys, loadedKeys));
+      }
+    }
+
+    this.#trackedChildren = this.#reorderTrackedChildren(loadedKeys);
     this.#emit('load');
 
     return childObjects;
@@ -242,14 +288,20 @@ export default class CompositionCollection {
     if (!skipMutate) {
       this.#provider.remove(this.domainObject, child.identifier);
     } else {
+      const keyString = this.#keyStringFor(child);
+
+      if (!this.#trackedChildren.has(keyString)) {
+        return;
+      }
+
       if (this.returnMutables) {
-        let keyString = this.#publicAPI.objects.makeKeyString(child);
         if (this.#mutables[keyString] !== undefined && this.#mutables[keyString].isMutable) {
           this.#publicAPI.objects.destroyMutable(this.#mutables[keyString]);
           delete this.#mutables[keyString];
         }
       }
 
+      this.#trackedChildren.delete(keyString);
       this.#emit('remove', child);
     }
   }
@@ -281,7 +333,67 @@ export default class CompositionCollection {
    * @param {Object} reorderMap
    */
   #onProviderReorder(reorderMap) {
+    const previousKeys = [...this.#trackedChildren.keys()];
+    const reorderedKeys = previousKeys.slice();
+
+    reorderMap.forEach(({ oldIndex, newIndex }) => {
+      reorderedKeys[newIndex] = previousKeys[oldIndex];
+    });
+
+    if (reorderedKeys.length > 0) {
+      this.#trackedChildren = this.#reorderTrackedChildren(reorderedKeys);
+    }
+
     this.#emit('reorder', reorderMap);
+  }
+
+  /**
+   * Build a complete old-index to new-index plan for the given child order.
+   * View implementations apply this plan to their current list, so it must
+   * describe the final position of every child rather than just the moved one.
+   *
+   * @private
+   * @param {string[]} previousKeys
+   * @param {string[]} nextKeys
+   * @returns {Array<{oldIndex: number, newIndex: number}>}
+   */
+  #reorderPlan(previousKeys, nextKeys) {
+    return nextKeys.map((keyString, newIndex) => ({
+      oldIndex: previousKeys.indexOf(keyString),
+      newIndex
+    }));
+  }
+
+  /**
+   * Return a copy of the tracked child map in the given order.
+   *
+   * @private
+   * @param {string[]} orderedKeys
+   * @returns {Map<string, DomainObject>}
+   */
+  #reorderTrackedChildren(orderedKeys) {
+    const reordered = new Map();
+
+    orderedKeys.forEach((keyString) => {
+      if (this.#trackedChildren.has(keyString)) {
+        reordered.set(keyString, this.#trackedChildren.get(keyString));
+      }
+    });
+
+    return reordered;
+  }
+
+  /**
+   * Resolve the key string for either a domain object or an identifier.
+   *
+   * @private
+   * @param {DomainObject | import('openmct').Identifier} childOrIdentifier
+   * @returns {string}
+   */
+  #keyStringFor(childOrIdentifier) {
+    const identifier = childOrIdentifier?.identifier ?? childOrIdentifier;
+
+    return this.#publicAPI.objects.makeKeyString(identifier);
   }
 
   /**
@@ -322,16 +434,6 @@ export default class CompositionCollection {
       } else {
         l.callback(...payload);
       }
-    });
-  }
-
-  /**
-   * Destroy all mutables.
-   * @private
-   */
-  #cleanUpMutables() {
-    Object.values(this.#mutables).forEach((mutable) => {
-      this.#publicAPI.objects.destroyMutable(mutable);
     });
   }
 }

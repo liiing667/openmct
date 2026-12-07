@@ -136,6 +136,38 @@ describe('The Composition API', function () {
         expect(domainObject.composition[3]).toEqual(mockChildObject.identifier);
       });
     });
+
+    it('notifies each add listener once for a single addition', async () => {
+      const firstListener = jasmine.createSpy('firstAddListener');
+      const secondListener = jasmine.createSpy('secondAddListener');
+      const mockChildObject = {
+        identifier: {
+          key: 'mock-key',
+          namespace: ''
+        }
+      };
+
+      composition.on('add', firstListener);
+      composition.on('add', secondListener);
+      composition.add(mockChildObject);
+
+      // Provider additions resolve asynchronously through objects.get.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(firstListener.calls.count()).toEqual(1);
+      expect(secondListener.calls.count()).toEqual(1);
+    });
+
+    it('does not re-notify children when loaded more than once', async () => {
+      const addListener = jasmine.createSpy('addListener');
+      composition.on('add', addListener);
+
+      await composition.load();
+      expect(addListener.calls.count()).toEqual(3);
+
+      await composition.load();
+      expect(addListener.calls.count()).toEqual(3);
+    });
   });
 
   describe('static custom composition', function () {
@@ -302,6 +334,23 @@ describe('The Composition API', function () {
             }
           });
         });
+
+    it('subscribes to the provider once for multiple listeners', function () {
+      const firstListener = jasmine.createSpy('firstListener');
+      const secondListener = jasmine.createSpy('secondListener');
+
+      composition.on('add', firstListener);
+      composition.on('add', secondListener);
+
+      expect(customProvider.on.calls.count()).toEqual(1);
+
+      composition.off('add', firstListener);
+      expect(customProvider.on.calls.count()).toEqual(1);
+      expect(customProvider.off).not.toHaveBeenCalled();
+
+      composition.off('add', secondListener);
+      expect(customProvider.off.calls.count()).toEqual(1);
+    });
     });
   });
 });

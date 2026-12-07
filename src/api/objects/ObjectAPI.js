@@ -69,7 +69,6 @@ export default class ObjectAPI {
   #makeKeyString;
   #parseKeyString;
   #identifierEquals;
-  #refresh;
   #openmct;
 
   /**
@@ -80,7 +79,6 @@ export default class ObjectAPI {
     this.#makeKeyString = makeKeyString;
     this.#parseKeyString = parseKeyString;
     this.#identifierEquals = identifierEquals;
-    this.#refresh = refresh;
     this.#openmct = openmct;
 
     this.typeRegistry = typeRegistry;
@@ -363,9 +361,15 @@ export default class ObjectAPI {
    * Save this domain object in its current state.
    *
    * @param {DomainObject} domainObject the domain object to save
+   * @param {Object} [options]
+   * @param {boolean} [options.preserveLocalOnConflict=true] keep local
+   *        modifications and leave the active transaction intact when the
+   *        provider reports a conflict, so the edit can be re-adjudicated and
+   *        retried.
    * @returns {Promise} a promise which will resolve when the domain object has been saved, or be rejected if it cannot be saved
    */
-  async save(domainObject) {
+  async save(domainObject, options = {}) {
+    const { preserveLocalOnConflict = true } = options;
     const provider = this.getProvider(domainObject.identifier);
     let result;
     let lastPersistedTime;
@@ -411,9 +415,10 @@ export default class ObjectAPI {
             savedResolve(response);
           })
           .catch((error) => {
-            if (!isNewObject) {
-              this.#mutate(domainObject, 'persisted', lastPersistedTime);
-            }
+            // Restore the persisted marker so a failed save does not make the
+            // object look confirmed. This also allows a new object that
+            // conflicted to be retried as a create.
+            this.#mutate(domainObject, 'persisted', lastPersistedTime);
 
             savedReject(error);
           });
@@ -440,11 +445,16 @@ export default class ObjectAPI {
             `Conflict detected while saving ${this.#makeKeyString(domainObject.identifier)}`
           );
 
-          if (this.isTransactionActive()) {
+          // By default a conflict must not discard the user's work. Leaving
+          // local modifications and the transaction in place allows the caller
+          // to re-adjudicate and retry the whole work unit.
+          if (!preserveLocalOnConflict && this.isTransactionActive()) {
             this.endTransaction();
           }
 
-          await this.#refresh(domainObject);
+          if (!preserveLocalOnConflict) {
+            await this.refresh(domainObject);
+          }
         }
       }
 
@@ -684,11 +694,16 @@ export default class ObjectAPI {
    */
   async refresh(domainObject, forceRemote = false) {
     const refreshedObject = await this.get(domainObject.identifier, null, forceRemote);
+    const oldModel = JSON.parse(JSON.stringify(domainObject));
 
     if (domainObject.isMutable) {
       domainObject.$refresh(refreshedObject);
     } else {
       refresh(domainObject, refreshedObject);
+      // Non-mutable objects are not observed by MutableDomainObject, so emit
+      // the mutation event here. Composition providers rely on it to reconcile
+      // views after a cancel, retry, or explicit refresh.
+      this.eventEmitter.emit('mutation', domainObject, oldModel);
     }
 
     return domainObject;

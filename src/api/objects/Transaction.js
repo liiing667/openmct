@@ -32,6 +32,12 @@ export default class Transaction {
     this.dirtyObjects = {};
     /** @type {import('./ObjectAPI').default} */
     this.objectAPI = objectAPI;
+    /** @type {Promise<any> | null} */
+    this.commitPromise = null;
+    /** @type {{saved: Array, failed: Array} | undefined} */
+    this.lastCommitResult = undefined;
+    /** @type {{refreshed: Array, failed: Array} | undefined} */
+    this.lastCancelResult = undefined;
   }
 
   /**
@@ -45,26 +51,81 @@ export default class Transaction {
   }
 
   /**
+   * Returns all objects whose changes have not been confirmed by persistence.
+   * A partially failed commit intentionally leaves every object in this list,
+   * including the ones that were saved successfully, so the work unit can be
+   * inspected and retried as a whole.
+   *
+   * @returns {DomainObject[]}
+   */
+  getPendingObjects() {
+    return Object.values(this.dirtyObjects);
+  }
+
+  /**
+   * @returns {boolean} true if the work unit contains unconfirmed changes.
+   */
+  hasPendingChanges() {
+    return this.getPendingObjects().length > 0;
+  }
+
+  /**
+   * @returns {{saved: Array, failed: Array} | undefined} the result of the
+   *          most recent commit attempt.
+   */
+  getLastCommitResult() {
+    return this.lastCommitResult;
+  }
+
+  /**
    * Cancels the transaction and reverts changes.
    * @returns {Promise<void[]>}
    */
-  cancel() {
-    return this._clear();
+  async cancel() {
+    const action = (obj) => this.objectAPI.refresh(obj, true);
+    const objects = this.getPendingObjects();
+    const results = await Promise.allSettled(
+      objects.map((object) => this.createDirtyObjectPromise(object, action))
+    );
+    const refreshed = [];
+    const failed = [];
+
+    results.forEach((result, index) => {
+      const object = objects[index];
+      const key = this.objectAPI.makeKeyString(object.identifier);
+
+      if (result.status === 'fulfilled') {
+        refreshed.push({ object, value: result.value });
+        delete this.dirtyObjects[key];
+      } else {
+        failed.push({ object, error: result.reason });
+      }
+    });
+
+    this.lastCancelResult = { refreshed, failed };
+    this.throwIfFailed(failed, 'refresh');
+
+    return results.map((result) => result.value);
   }
 
   /**
    * Commits the transaction and saves changes.
    * @returns {Promise<void[]>}
    */
-  commit() {
-    const promiseArray = [];
-    const save = this.objectAPI.save.bind(this.objectAPI);
+  async commit() {
+    // Serialize commits for the same work unit. Calling commit() again while
+    // a previous attempt is in flight must not save the same objects twice.
+    if (this.commitPromise) {
+      return this.commitPromise;
+    }
 
-    Object.values(this.dirtyObjects).forEach((object) => {
-      promiseArray.push(this.createDirtyObjectPromise(object, save));
-    });
+    this.commitPromise = this.saveAllPendingObjects();
 
-    return Promise.all(promiseArray);
+    try {
+      return await this.commitPromise;
+    } finally {
+      this.commitPromise = null;
+    }
   }
 
   /**
@@ -76,16 +137,83 @@ export default class Transaction {
    * @returns {Promise<T>}
    */
   createDirtyObjectPromise(object, action, ...args) {
-    return new Promise((resolve, reject) => {
-      action(object, ...args)
-        .then((success) => {
-          const key = this.objectAPI.makeKeyString(object.identifier);
+    // Defer and wrap the action so a synchronous throw is treated the same as
+    // a rejected save. Dirty objects are only removed once the entire work
+    // unit has been confirmed, never one object at a time.
+    return Promise.resolve().then(() => action(object, ...args));
+  }
 
-          delete this.dirtyObjects[key];
-          resolve(success);
-        })
-        .catch(reject);
+  /**
+   * Save every pending object and only clear the work unit when all of them
+   * have been confirmed by persistence. If any object fails, the pending list
+   * is left intact so a retry can re-save the failed object while already
+   * persisted objects resolve as no-ops.
+   *
+   * @private
+   * @returns {Promise<any[]>}
+   */
+  async saveAllPendingObjects() {
+    const objects = this.getPendingObjects();
+    const save = this.objectAPI.save.bind(this.objectAPI);
+    const results = await Promise.allSettled(
+      objects.map((object) => this.createDirtyObjectPromise(object, save))
+    );
+    const saved = [];
+    const failed = [];
+
+    results.forEach((result, index) => {
+      const object = objects[index];
+
+      if (result.status === 'fulfilled') {
+        saved.push({ object, value: result.value });
+      } else {
+        failed.push({ object, error: result.reason });
+      }
     });
+
+    this.lastCommitResult = { saved, failed };
+
+    if (failed.length > 0) {
+      this.throwIfFailed(failed, 'save');
+    }
+
+    // Every object in the unit was persisted. Only now is it safe to drop
+    // them from the pending list.
+    objects.forEach((object) => {
+      const key = this.objectAPI.makeKeyString(object.identifier);
+      delete this.dirtyObjects[key];
+    });
+
+    return results.map((result) => result.value);
+  }
+
+  /**
+   * Reject with the first failure while retaining information about every
+   * failed object on the error.
+   *
+   * @private
+   * @param {Array<{object: DomainObject, error: any}>} failures
+   * @param {string} operation
+   */
+  throwIfFailed(failures, operation) {
+    const firstFailure = failures[0];
+    let error = firstFailure.error;
+
+    if (error === undefined || error === null) {
+      error = new Error(`Transaction ${operation} failed`);
+    } else if (typeof error !== 'object') {
+      error = new Error(String(error));
+    }
+
+    try {
+      error.transactionFailures = failures;
+      error.transactionOperation = operation;
+    } catch {
+      // Some errors are frozen or otherwise not extensible. The original
+      // rejection is still more useful than replacing it.
+    }
+
+    throw error;
   }
 
   /**
@@ -106,21 +234,6 @@ export default class Transaction {
     return dirtyObject;
   }
 
-  /**
-   * Clears the transaction and refreshes objects.
-   * @returns {Promise<void[]>}
-   * @private
-   */
-  _clear() {
-    const promiseArray = [];
-    const action = (obj) => this.objectAPI.refresh(obj, true);
-
-    Object.values(this.dirtyObjects).forEach((object) => {
-      promiseArray.push(this.createDirtyObjectPromise(object, action));
-    });
-
-    return Promise.all(promiseArray);
-  }
 }
 
 /**

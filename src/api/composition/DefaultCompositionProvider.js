@@ -206,47 +206,6 @@ export default class DefaultCompositionProvider extends CompositionProvider {
     newComposition.splice(insertPosition, 0, domainObject.composition[oldIndex]);
     newComposition.splice(removeId, 1);
 
-    let reorderPlan = [
-      {
-        oldIndex,
-        newIndex
-      }
-    ];
-
-    if (oldIndex > newIndex) {
-      for (let i = newIndex; i < oldIndex; i++) {
-        reorderPlan.push({
-          oldIndex: i,
-          newIndex: i + 1
-        });
-      }
-    } else {
-      for (let i = oldIndex + 1; i <= newIndex; i++) {
-        reorderPlan.push({
-          oldIndex: i,
-          newIndex: i - 1
-        });
-      }
-    }
-
     this.publicAPI.objects.mutate(domainObject, 'composition', newComposition);
-
-    /** @type {string} */
-    let id = makeKeyString(domainObject.identifier);
-    const listeners = this.listeningTo[id];
-
-    if (!listeners) {
-      return;
-    }
-
-    listeners.reorder.forEach(notify);
-
-    function notify(listener) {
-      if (listener.context) {
-        listener.callback.call(listener.context, reorderPlan);
-      } else {
-        listener.callback(reorderPlan);
-      }
-    }
   }
 }

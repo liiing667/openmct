@@ -224,7 +224,10 @@ export default class CompositionProvider {
       return;
     }
 
-    if (oldDomainObject.composition === undefined || newDomainObject.composition === undefined) {
+    if (
+      !Array.isArray(oldDomainObject.composition) ||
+      !Array.isArray(newDomainObject.composition)
+    ) {
       return;
     }
 
@@ -251,5 +254,25 @@ export default class CompositionProvider {
     removed.forEach(function (removedChild) {
       listeners.remove.forEach(notify(removedChild));
     });
+
+    // A pure reorder does not add or remove anything, but views still need to
+    // be told about it. This is the path used when a reorder is committed,
+    // cancelled, or refreshed from persistence, so it must produce the same
+    // notification as an interactive reorder.
+    const sameChildren =
+      oldComposition.length === newComposition.length &&
+      newComposition.every((keyString) => oldComposition.includes(keyString));
+    const orderChanged =
+      sameChildren &&
+      newComposition.some((keyString, index) => keyString !== oldComposition[index]);
+
+    if (orderChanged) {
+      const reorderPlan = newComposition.map((keyString, newIndex) => ({
+        oldIndex: oldComposition.indexOf(keyString),
+        newIndex
+      }));
+
+      listeners.reorder.forEach(notify(reorderPlan));
+    }
   }
 }
