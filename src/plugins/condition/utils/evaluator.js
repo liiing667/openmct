@@ -22,6 +22,10 @@
 import { TRIGGER } from './constants.js';
 
 export function evaluateResults(results, trigger) {
+  if (!results || !results.length) {
+    return undefined;
+  }
+
   if (trigger && trigger === TRIGGER.XOR) {
     return matchExact(results, 1);
   } else if (trigger && trigger === TRIGGER.NOT) {
@@ -35,7 +39,10 @@ export function evaluateResults(results, trigger) {
 
 function matchAll(results) {
   for (let result of results) {
-    if (result !== true) {
+    if (result === undefined) {
+      // cannot confirm every criterion while data is still unknown
+      return undefined;
+    } else if (result !== true) {
       return false;
     }
   }
@@ -44,10 +51,20 @@ function matchAll(results) {
 }
 
 function matchAny(results) {
+  let hasUnknownResults = false;
   for (let result of results) {
     if (result === true) {
       return true;
     }
+
+    if (result === undefined) {
+      hasUnknownResults = true;
+    }
+  }
+
+  if (hasUnknownResults) {
+    // a currently-unknown criterion may still become true, so the match is not yet known
+    return undefined;
   }
 
   return false;
@@ -55,9 +72,12 @@ function matchAny(results) {
 
 function matchExact(results, target) {
   let matches = 0;
+  let unknownResults = 0;
   for (let result of results) {
     if (result === true) {
       matches++;
+    } else if (result === undefined) {
+      unknownResults++;
     }
 
     if (matches > target) {
@@ -65,5 +85,16 @@ function matchExact(results, target) {
     }
   }
 
-  return matches === target;
+  if (matches === target) {
+    if (unknownResults > 0) {
+      // the remaining unknown criteria could still match and exceed the target
+      return undefined;
+    }
+
+    return true;
+  }
+
+  // not enough confirmed matches; if the deficit can be made up by unknown
+  // criteria the outcome is still unknown, otherwise it is definitely false
+  return target - matches <= unknownResults ? undefined : false;
 }

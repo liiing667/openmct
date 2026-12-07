@@ -61,6 +61,8 @@ export default class TelemetryCriterion extends EventEmitter {
     this.initialize();
     this.emitEvent('criterionUpdated', this);
 
+    this.handleStaleTelemetry = this.handleStaleTelemetry.bind(this);
+    this.subscribeToStaleness = this.subscribeToStaleness.bind(this);
     this.openmct.time.on('clockChanged', this.subscribeToStaleness);
   }
 
@@ -180,7 +182,7 @@ export default class TelemetryCriterion extends EventEmitter {
 
   formatData(data) {
     const datum = {
-      result: this.computeResult(data)
+      result: data === undefined ? undefined : this.computeResult(data)
     };
 
     if (data) {
@@ -208,12 +210,20 @@ export default class TelemetryCriterion extends EventEmitter {
           this.ageCheck.update(validatedData);
         }
 
-        this.result = false;
+        if (data === undefined) {
+          // no telemetry has been received yet; the age check timer decides
+          this.result = undefined;
+        } else {
+          this.result = false;
+        }
       } else {
-        this.result = this.computeResult(validatedData);
+        this.result = data === undefined ? undefined : this.computeResult(validatedData);
       }
-      this.#lastUpdated = data[currentTimeSystemKey];
-      this.#lastTimeSystem = currentTimeSystemKey;
+
+      if (data !== undefined) {
+        this.#lastUpdated = data[currentTimeSystemKey];
+        this.#lastTimeSystem = currentTimeSystemKey;
+      }
     }
   }
 
@@ -232,7 +242,8 @@ export default class TelemetryCriterion extends EventEmitter {
     if (!this.isValid()) {
       return {
         id: this.id,
-        data: this.formatData({})
+        // keep the criterion unknown rather than claiming a definite false
+        data: this.formatData(undefined)
       };
     }
 
@@ -242,7 +253,9 @@ export default class TelemetryCriterion extends EventEmitter {
       .request(this.telemetryObject, options)
       .then((results) => {
         const latestDatum = results.length ? results[results.length - 1] : {};
-        const normalizedDatum = this.createNormalizedDatum(latestDatum, telemetryObject);
+        const normalizedDatum = results.length
+          ? this.createNormalizedDatum(latestDatum, telemetryObject)
+          : undefined;
 
         return {
           id: this.id,
@@ -252,7 +265,7 @@ export default class TelemetryCriterion extends EventEmitter {
       .catch((error) => {
         return {
           id: this.id,
-          data: this.formatData()
+          data: this.formatData(undefined)
         };
       });
   }
@@ -356,7 +369,8 @@ export default class TelemetryCriterion extends EventEmitter {
     delete this.telemetryObjectIdAsString;
 
     if (this.ageCheck) {
-      delete this.ageCheck;
+      this.ageCheck.clear();
+      this.ageCheck = undefined;
     }
 
     this.openmct.time.off('clockChanged', this.subscribeToStaleness);

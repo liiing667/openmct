@@ -103,16 +103,13 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
   }
 
   handleStaleTelemetry(id, stalenessResponse) {
-    if (this.telemetryDataCache) {
-      if (this.stalenessSubscription[id].stalenessUtils.shouldUpdateStaleness(stalenessResponse)) {
+    const subscription = this.stalenessSubscription?.[id];
+    if (this.telemetryDataCache && subscription) {
+      if (subscription.stalenessUtils.shouldUpdateStaleness(stalenessResponse)) {
         this.telemetryDataCache[id] = stalenessResponse.isStale;
         this.result = evaluateResults(Object.values(this.telemetryDataCache), this.telemetry);
-        this.setLastUpdatedTime(
-          this.stalenessSubscription[id].stalenessUtils.lastStalenessResponseTime
-        );
-        this.setLastUpdatedTimeSystem(
-          this.stalenessSubscription[id].stalenessUtils.lastStalenessTimeSystem
-        );
+        this.setLastUpdatedTime(subscription.stalenessUtils.lastStalenessResponseTime);
+        this.setLastUpdatedTimeSystem(subscription.stalenessUtils.lastStalenessTimeSystem);
         this.emitEvent('telemetryStaleness', this);
       }
     }
@@ -148,10 +145,16 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
     });
     telemetryCacheIds.forEach((id) => {
       delete this.telemetryDataCache[id];
-      delete this.ageCheck[id];
-      this.stalenessSubscription[id].unsubscribe();
-      this.stalenessSubscription[id].stalenessUtils.destroy();
-      delete this.stalenessSubscription[id];
+      if (this.ageCheck?.[id]) {
+        this.ageCheck[id].clear();
+        delete this.ageCheck[id];
+      }
+
+      if (this.stalenessSubscription?.[id]) {
+        this.stalenessSubscription[id].unsubscribe?.();
+        this.stalenessSubscription[id].stalenessUtils?.destroy();
+        delete this.stalenessSubscription[id];
+      }
     });
   }
 
@@ -160,14 +163,17 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
       this.telemetryDataCache[data.id] = this.computeResult(data);
     }
 
-    let keys = Object.keys(telemetryObjects);
-    keys.forEach((key) => {
-      let telemetryObject = telemetryObjects[key];
-      const id = this.openmct.objects.makeKeyString(telemetryObject.identifier);
-      if (this.telemetryDataCache[id] === undefined) {
-        this.telemetryDataCache[id] = false;
-      }
-    });
+    if (telemetryObjects) {
+      let keys = Object.keys(telemetryObjects);
+      keys.forEach((key) => {
+        let telemetryObject = telemetryObjects[key];
+        const id = this.openmct.objects.makeKeyString(telemetryObject.identifier);
+        if (this.telemetryDataCache[id] === undefined) {
+          // never received data for this endpoint: leave it unknown
+          this.telemetryDataCache[id] = undefined;
+        }
+      });
+    }
 
     const datum = {
       result: evaluateResults(Object.values(this.telemetryDataCache), this.telemetry)
@@ -185,6 +191,15 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
   updateResult(allTelemetryDataMap, telemetryObjects) {
     const validatedData = this.isValid() ? allTelemetryDataMap : this.#emptyMap;
 
+    // make sure every endpoint currently in composition participates in the
+    // evaluation, including endpoints that have never produced data (unknown)
+    Object.values(telemetryObjects).forEach((telemetryObject) => {
+      const id = this.openmct.objects.makeKeyString(telemetryObject.identifier);
+      if (this.telemetryDataCache[id] === undefined) {
+        this.telemetryDataCache[id] = undefined;
+      }
+    });
+
     if (validatedData && !this.isStalenessCheck()) {
       if (this.isOldCheck()) {
         Object.keys(this.telemetryDataCache).forEach((objectIdKeystring) => {
@@ -192,23 +207,19 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
             this.ageCheck[objectIdKeystring].update(validatedData.get(objectIdKeystring));
           }
 
-          this.telemetryDataCache[objectIdKeystring] = false;
+          const datum = validatedData.get(objectIdKeystring);
+          // fresh data resets the "old" flag; endpoints with no data stay unknown
+          this.telemetryDataCache[objectIdKeystring] =
+            datum === undefined ? undefined : false;
         });
       } else {
         Object.keys(this.telemetryDataCache).forEach((objectIdKeystring) => {
-          this.telemetryDataCache[objectIdKeystring] = this.computeResult(
-            validatedData.get(objectIdKeystring)
-          );
+          const datum = validatedData.get(objectIdKeystring);
+          this.telemetryDataCache[objectIdKeystring] =
+            datum === undefined ? undefined : this.computeResult(datum);
         });
       }
     }
-
-    Object.values(telemetryObjects).forEach((telemetryObject) => {
-      const id = this.openmct.objects.makeKeyString(telemetryObject.identifier);
-      if (this.telemetryDataCache[id] === undefined) {
-        this.telemetryDataCache[id] = false;
-      }
-    });
 
     this.result = evaluateResults(Object.values(this.telemetryDataCache), this.telemetry);
   }
@@ -242,19 +253,25 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
       const timeSystem = this.openmct.time.getTimeSystem();
 
       telemetryRequestsResults.forEach((results, index) => {
-        const latestDatum =
-          Array.isArray(results) && results.length ? results[results.length - 1] : {};
+        const hasResults = Array.isArray(results) && results.length > 0;
+        const latestDatum = hasResults ? results[results.length - 1] : {};
         const datumId = keys[index];
-        const normalizedDatum = this.createNormalizedDatum(latestDatum, telemetryObjects[datumId]);
+        const normalizedDatum = hasResults
+          ? this.createNormalizedDatum(latestDatum, telemetryObjects[datumId])
+          : undefined;
 
-        telemetryDataCache[datumId] = this.computeResult(normalizedDatum);
+        telemetryDataCache[datumId] = hasResults
+          ? this.computeResult(normalizedDatum)
+          : undefined;
 
-        latestTimestamp = getLatestTimestamp(
-          latestTimestamp,
-          normalizedDatum,
-          timeSystems,
-          timeSystem
-        );
+        if (hasResults) {
+          latestTimestamp = getLatestTimestamp(
+            latestTimestamp,
+            normalizedDatum,
+            timeSystems,
+            timeSystem
+          );
+        }
       });
 
       const datum = {
@@ -297,15 +314,16 @@ export default class AllTelemetryCriterion extends TelemetryCriterion {
     delete this.telemetryDataCache;
 
     if (this.ageCheck) {
-      Object.values(this.ageCheck).forEach((subscription) => subscription.clear);
+      Object.values(this.ageCheck).forEach((subscription) => subscription.clear());
       delete this.ageCheck;
     }
 
     if (this.stalenessSubscription) {
       Object.values(this.stalenessSubscription).forEach((subscription) => {
-        subscription.unsubscribe();
-        subscription.stalenessUtils.destroy();
+        subscription.unsubscribe?.();
+        subscription.stalenessUtils?.destroy();
       });
+      delete this.stalenessSubscription;
     }
   }
 }

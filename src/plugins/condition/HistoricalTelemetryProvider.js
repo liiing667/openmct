@@ -218,9 +218,12 @@ export default class HistoricalTelemetryProvider {
         if (criterion?.telemetry) {
           const conditionInputTelemetryId = this.openmct.objects.makeKeyString(criterion.telemetry);
           const inputTelemetry = historicalTelemetryMap.get(conditionInputTelemetryId);
-          return criterion.computeResult(inputTelemetry);
+          // no datum available at this timestamp: keep the criterion unknown
+          // instead of asserting a definite false
+          return inputTelemetry === undefined ? undefined : criterion.computeResult(inputTelemetry);
         }
-        return false;
+
+        return undefined;
       });
 
       const result = evaluateResults(criteriaResults, condition.trigger);

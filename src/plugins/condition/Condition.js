@@ -79,20 +79,26 @@ export default class Condition extends EventEmitter {
     return this.#definition.configuration;
   }
 
-  updateResult(latestDataTable, telemetryIdThatChanged) {
+  updateResult(latestDataTable, telemetryIdThatChanged, force = false) {
     if (!latestDataTable) {
       return;
     }
 
     // if all the criteria in this condition have no telemetry, we want to force the condition result to evaluate
-    if (this.hasNoTelemetry() || this.isTelemetryUsed(telemetryIdThatChanged)) {
+    if (force || this.hasNoTelemetry() || this.isTelemetryUsed(telemetryIdThatChanged)) {
       const currentTimeSystemKey = this.openmct.time.getTimeSystem().key;
       this.criteria.forEach((criterion) => {
         if (this.isAnyOrAllTelemetry(criterion)) {
           criterion.updateResult(latestDataTable, this.conditionManager.telemetryObjects);
         } else {
           const relevantDatum = latestDataTable.get(criterion.telemetryObjectIdAsString);
-          if (criterion.shouldUpdateResult(relevantDatum, currentTimeSystemKey)) {
+          const datumHasTimestamp =
+            relevantDatum && relevantDatum[currentTimeSystemKey] !== undefined;
+          if (
+            force ||
+            (datumHasTimestamp &&
+              criterion.shouldUpdateResult(relevantDatum, currentTimeSystemKey))
+          ) {
             criterion.updateResult(relevantDatum, currentTimeSystemKey);
           }
         }
@@ -208,16 +214,26 @@ export default class Condition extends EventEmitter {
     let found = this.findCriterion(id);
     if (found) {
       const newCriterionConfiguration = this.generateCriterion(criterionConfiguration);
-      let newCriterion = new TelemetryCriterion(newCriterionConfiguration, this.openmct);
+      let criterion = found.item;
+      criterion.off('criterionUpdated', this.handleCriterionUpdated);
+      criterion.off('telemetryIsOld', this.handleOldTelemetryCriterion);
+      criterion.off('telemetryStaleness', this.handleTelemetryStaleness);
+      criterion.destroy();
+
+      let newCriterion;
+      if (
+        criterionConfiguration.telemetry &&
+        (criterionConfiguration.telemetry === 'any' ||
+          criterionConfiguration.telemetry === 'all')
+      ) {
+        newCriterion = new AllTelemetryCriterion(newCriterionConfiguration, this.openmct);
+      } else {
+        newCriterion = new TelemetryCriterion(newCriterionConfiguration, this.openmct);
+      }
+
       newCriterion.on('criterionUpdated', this.handleCriterionUpdated);
       newCriterion.on('telemetryIsOld', this.handleOldTelemetryCriterion);
       newCriterion.on('telemetryStaleness', this.handleTelemetryStaleness);
-
-      let criterion = found.item;
-      criterion.unsubscribe();
-      criterion.off('criterionUpdated', this.handleCriterionUpdated);
-      criterion.off('telemetryIsOld', this.handleOldTelemetryCriterion);
-      newCriterion.off('telemetryStaleness', this.handleTelemetryStaleness);
       this.criteria.splice(found.index, 1, newCriterion);
     }
   }
@@ -281,8 +297,15 @@ export default class Condition extends EventEmitter {
       this.trigger
     );
     if (this.result === true) {
-      const lastTimeStamp = updatedCriterion.data.getLastUpdatedTime();
-      const lastTimeSystem = updatedCriterion.data.getLastUpdatedTimeSystem().key;
+      const stalenessCriterion =
+        this.findCriterion(updatedCriterion.id)?.item ?? updatedCriterion.data;
+      const lastTimeStamp = stalenessCriterion?.getLastUpdatedTime?.();
+      const lastTimeSystem = stalenessCriterion?.getLastUpdatedTimeSystem?.()?.key;
+
+      if (lastTimeStamp === undefined || lastTimeSystem === undefined) {
+        return;
+      }
+
       const timestampObject = {};
 
       timestampObject[lastTimeSystem] = lastTimeStamp;

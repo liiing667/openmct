@@ -1,0 +1,4 @@
+node_modules/
+relay-staging/
+.home/
+*.log

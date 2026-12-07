@@ -74,7 +74,7 @@ describe('evaluate results', () => {
       name: 'allTrueWithUndefined',
       values: [true, true, true, undefined, true],
       any: true,
-      all: false,
+      all: undefined,
       not: false,
       xor: false
     },
@@ -82,25 +82,25 @@ describe('evaluate results', () => {
       name: 'oneTrueWithUndefined',
       values: [undefined, undefined, undefined, undefined, true],
       any: true,
-      all: false,
+      all: undefined,
       not: false,
-      xor: true
+      xor: undefined
     },
     {
       name: 'multipleTrueWithUndefined',
       values: [true, undefined, true, undefined, true],
       any: true,
-      all: false,
+      all: undefined,
       not: false,
       xor: false
     },
     {
       name: 'allUndefined',
       values: [undefined, undefined, undefined, undefined, undefined],
-      any: false,
-      all: false,
-      not: true,
-      xor: false
+      any: undefined,
+      all: undefined,
+      not: undefined,
+      xor: undefined
     },
     {
       name: 'singleTrue',
@@ -121,10 +121,10 @@ describe('evaluate results', () => {
     {
       name: 'singleUndefined',
       values: [undefined],
-      any: false,
-      all: false,
-      not: true,
-      xor: false
+      any: undefined,
+      all: undefined,
+      not: undefined,
+      xor: undefined
     }
     // , {
     //     name: 'empty',
@@ -169,6 +169,30 @@ describe('evaluate results', () => {
         const result = evaluateResults(test.values, TRIGGER.XOR);
         expect(result).toEqual(test[TRIGGER.XOR]);
       });
+    });
+  });
+
+  it('returns undefined (unknown) for every trigger when there are no criteria', () => {
+    Object.values(TRIGGER).forEach((trigger) => {
+      expect(evaluateResults([], trigger)).toBeUndefined();
+      expect(evaluateResults(undefined, trigger)).toBeUndefined();
+    });
+  });
+
+  describe('tri-state unknown handling', () => {
+    it('treats NOT as unknown until every criterion is known and false', () => {
+      expect(evaluateResults([false, undefined], TRIGGER.NOT)).toBeUndefined();
+      expect(evaluateResults([false, false], TRIGGER.NOT)).toBeTrue();
+      expect(evaluateResults([true, undefined], TRIGGER.NOT)).toBeFalse();
+    });
+
+    it('treats ALL as unknown while any criterion is unknown', () => {
+      expect(evaluateResults([true, undefined], TRIGGER.ALL)).toBeUndefined();
+    });
+
+    it('treats ANY as unknown while a potentially matching criterion is unknown', () => {
+      expect(evaluateResults([false, undefined], TRIGGER.ANY)).toBeUndefined();
+      expect(evaluateResults([false, false], TRIGGER.ANY)).toBeFalse();
     });
   });
 

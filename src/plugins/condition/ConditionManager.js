@@ -186,18 +186,117 @@ export default class ConditionManager extends EventEmitter {
   updateCondition(conditionConfiguration) {
     let condition = this.findConditionById(conditionConfiguration.id);
     if (condition) {
-      condition.update(conditionConfiguration);
-      conditionConfiguration.summary = this.updateConditionDescription(condition);
+      try {
+        this.#applyConditionUpdate(condition, conditionConfiguration);
+      } catch (error) {
+        // keep the last known-good rule live; the failed draft must never
+        // tear down the running condition or leave stale listeners behind
+        // #applyConditionUpdate already restored the runtime snapshot, so we
+        // only re-emit the output produced by the restored, last-known-good rule
+        console.error('Failed to apply condition update, retaining previous condition', error);
+        try {
+          this.recomputeConditions();
+        } catch (restoreError) {
+          console.error('Failed to restore previous condition', restoreError);
+        }
+      }
+    }
+  }
+
+  #applyConditionUpdate(condition, conditionConfiguration) {
+    if (!this.#isValidConditionConfiguration(conditionConfiguration)) {
+      throw new Error('Invalid condition configuration');
     }
 
-    let index = this.conditionSetDomainObject.configuration.conditionCollection.findIndex(
-      (item) => item.id === conditionConfiguration.id
-    );
-    if (index > -1) {
-      this.conditionSetDomainObject.configuration.conditionCollection[index] =
-        conditionConfiguration;
+    // snapshot the live runtime state so a failed apply can be restored
+    const snapshot = this.#snapshotCondition(condition);
+
+    try {
+      condition.update(conditionConfiguration);
+      conditionConfiguration.summary = this.updateConditionDescription(condition);
+
+      const index =
+        this.conditionSetDomainObject.configuration.conditionCollection.findIndex(
+          (item) => item.id === conditionConfiguration.id
+        );
+      if (index > -1) {
+        this.conditionSetDomainObject.configuration.conditionCollection[index] =
+          conditionConfiguration;
+      }
+
       this.persistConditions();
+      // re-evaluate immediately with the data already seen so the editor
+      // preview reflects the new draft without waiting for more telemetry.
+      // A re-evaluation failure must not roll back an otherwise valid rule edit.
+      try {
+        this.recomputeConditions();
+      } catch (recomputeError) {
+        console.error('Condition re-evaluation after update failed', recomputeError);
+      }
+    } catch (error) {
+      this.#restoreConditionSnapshot(condition, snapshot);
+      throw error;
     }
+  }
+
+  #isValidConditionConfiguration(conditionConfiguration) {
+    return (
+      conditionConfiguration &&
+      conditionConfiguration.id &&
+      conditionConfiguration.configuration &&
+      Array.isArray(conditionConfiguration.configuration.criteria)
+    );
+  }
+
+  #snapshotCondition(condition) {
+    const index = this.conditions.indexOf(condition);
+    const collectionIndex =
+      this.conditionSetDomainObject.configuration.conditionCollection.findIndex(
+        (item) => item.id === condition.id
+      );
+
+    return {
+      index,
+      collectionIndex,
+      definition: JSON.parse(
+        JSON.stringify(
+          this.conditionSetDomainObject.configuration.conditionCollection[collectionIndex]
+        )
+      ),
+      criteria: [...condition.criteria],
+      trigger: condition.trigger
+    };
+  }
+
+  #restoreConditionSnapshot(condition, snapshot) {
+    condition.criteria.forEach((criterion) => {
+      if (!snapshot.criteria.includes(criterion)) {
+        try {
+          criterion.destroy?.();
+        } catch (error) {
+          console.error('Failed to destroy criterion while restoring condition', error);
+        }
+      }
+    });
+    condition.criteria = snapshot.criteria;
+    condition.trigger = snapshot.trigger;
+    this.conditionSetDomainObject.configuration.conditionCollection[snapshot.collectionIndex] =
+      snapshot.definition;
+  }
+
+  /**
+   * Re-evaluates every condition against the latest known data and re-emits the
+   * current output. Used after rule edits so previews/applies take effect at once.
+   */
+  recomputeConditions() {
+    this.updateConditionResults(undefined, true);
+    const latestTimestamp = getLatestTimestamp(
+      {},
+      {},
+      this.timeSystems,
+      this.openmct.time.getTimeSystem()
+    );
+    this.updateCurrentCondition(latestTimestamp);
   }
 
   initCondition(conditionConfiguration, index) {
@@ -383,7 +482,9 @@ export default class ConditionManager extends EventEmitter {
       } = resultObj;
 
       if (this.findConditionById(id)) {
-        conditionResults[id] = Boolean(result);
+        // preserve the tri-state: undefined means the criterion/condition is
+        // still unknown (no telemetry yet), it must not become a definite false
+        conditionResults[id] = result === undefined ? undefined : Boolean(result);
       }
 
       latestTimestamp = getLatestTimestamp(
@@ -472,10 +573,14 @@ export default class ConditionManager extends EventEmitter {
     }
   }
 
-  updateConditionResults(keyStringForUpdatedTelemetryObject) {
+  updateConditionResults(keyStringForUpdatedTelemetryObject, force = false) {
     //We want to stop when the first condition evaluates to true.
     const matchingCondition = this.conditions.find((condition) => {
-      condition.updateResult(this.#latestDataTable, keyStringForUpdatedTelemetryObject);
+      condition.updateResult(
+        this.#latestDataTable,
+        keyStringForUpdatedTelemetryObject,
+        force
+      );
 
       return condition.result === true;
     });
@@ -617,7 +722,30 @@ export default class ConditionManager extends EventEmitter {
         'configuration.conditionTestData',
         this.testData.conditionTestInputs
       );
+
+      if (this.testData.applied) {
+        this.#recomputeWithPreviewData();
+      }
     }
+  }
+
+  /**
+   * Re-runs every rule using the currently applied test data (or the latest
+   * real datum when no test value is set for a metadata field) so a draft can
+   * be previewed even when no new telemetry is being received.
+   */
+  #recomputeWithPreviewData() {
+    Object.values(this.telemetryObjects).forEach((telemetryObject) => {
+      const normalizedDatum = this.createNormalizedDatum(
+        this.#latestDataTable.get(
+          this.openmct.objects.makeKeyString(telemetryObject.identifier)
+        ) ?? {},
+        telemetryObject
+      );
+      this.#latestDataTable.set(normalizedDatum.id, normalizedDatum);
+    });
+
+    this.recomputeConditions();
   }
 
   persistConditions() {

@@ -193,4 +193,43 @@ describe('The condition', function () {
     conditionObj.updateResult(latestDataTable, '1234');
     expect(conditionObj.result).toBeTrue();
   });
+
+  it('starts with an unknown result until telemetry is received', function () {
+    const freshCondition = new Condition(testConditionDefinition, openmct, conditionManager);
+    freshCondition.updateResult(new Map(), testTelemetryObject.identifier.key);
+    expect(freshCondition.result).toBeUndefined();
+  });
+
+  it(
+    'updates an existing criterion without throwing (regression: unsubscribe is not a function)',
+    function () {
+      const criterionId = testConditionDefinition.configuration.criteria[0].id;
+      const updatedCriterionConfiguration = {
+        id: criterionId,
+        telemetry: testTelemetryObject.identifier,
+        operation: 'notEqualTo',
+        input: ['1'],
+        metadata: 'value'
+      };
+
+      expect(function () {
+        conditionObj.updateCriterion(criterionId, updatedCriterionConfiguration);
+      }).not.toThrow();
+
+      expect(conditionObj.criteria.length).toEqual(1);
+      expect(conditionObj.criteria[0].operation).toEqual('notEqualTo');
+    }
+  );
+
+  it('force re-evaluates criteria against data already seen', function () {
+    const latestDataTable = new Map([
+      [
+        testTelemetryObject.identifier.key,
+        { value: '9', utc: 1, id: testTelemetryObject.identifier.key }
+      ]
+    ]);
+
+    conditionObj.updateResult(latestDataTable, 'telemetry-not-used-by-this-condition', true);
+    expect(conditionObj.result).toBeFalse();
+  });
 });
